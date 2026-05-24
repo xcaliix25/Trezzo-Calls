@@ -1,0 +1,208 @@
+// backend/socket/messengerSocket.js
+import jwt from 'jsonwebtoken';
+import { Conversation } from '../models/Conversation.js';
+import { config } from '../config/index.js';
+
+/**
+ * Jedna globální instance Socket.IO pro messenger
+ */
+let ioInstance = null;
+
+// userId -> { sockets: Set(socketId), lastSeen: Date }
+const onlineUsers = new Map();
+
+/**
+ * Inicializace messenger namespace
+ * @param {import('socket.io').Server} io
+ */
+export function initMessengerSocket(io) {
+  ioInstance = io;
+
+  const nsp = io.of('/messenger');
+
+  // Middleware – JWT auth z query nebo headeru
+  nsp.use((socket, next) => {
+    try {
+      const token =
+        socket.handshake.auth?.token ||
+        socket.handshake.query?.token ||
+        socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, '');
+
+      if (!token) {
+        return next(new Error('Neautorizováno (chybí token).'));
+      }
+
+      const secret = String(config?.secrets?.jwtSecret || '').trim();
+if (!secret) {
+  return next(new Error('Server misconfigured (JWT secret missing).'));
+}
+      const payload = jwt.verify(token, secret);
+
+      if (!payload || !payload.email) {
+        return next(new Error('Neplatný token.'));
+      }
+
+      socket.user = {
+        id: payload.id || payload._id,
+        email: payload.email,
+        accountType: payload.accountType || 'FREE',
+      };
+
+      next();
+    } catch (err) {
+      next(new Error('Neautorizováno.'));
+    }
+  });
+
+  nsp.on('connection', async (socket) => {
+    const user = socket.user;
+    if (!user?.id) {
+      socket.disconnect(true);
+      return;
+    }
+
+    const userId = String(user.id);
+
+    // Přidáme socket do mapy onlineUsers
+    let entry = onlineUsers.get(userId);
+    if (!entry) {
+      entry = { sockets: new Set(), lastSeen: new Date() };
+      onlineUsers.set(userId, entry);
+    }
+    entry.sockets.add(socket.id);
+    entry.lastSeen = new Date();
+
+    // Socket přidáme do vlastní roomky usera
+    socket.join(`user:${userId}`);
+
+    // Můžeš podle potřeby přidat roomky podle konverzací
+    // (např. při otevření vlákna eventem "join:conversation")
+
+    // Po připojení pošleme klientovi, které kontakty jsou online
+    socket.emit('messenger:presenceSnapshot', getPresenceSnapshot());
+
+    // Broadcast, že user je online
+    nsp.emit('messenger:presenceUpdate', {
+      userId,
+      online: true,
+      lastSeen: entry.lastSeen,
+    });
+
+    // Handlery z klienta (typing, join konverzace, atd.)
+    socket.on('messenger:joinConversation', (conversationId) => {
+      if (conversationId) {
+        socket.join(`conv:${conversationId}`);
+      }
+    });
+
+    socket.on('messenger:leaveConversation', (conversationId) => {
+      if (conversationId) {
+        socket.leave(`conv:${conversationId}`);
+      }
+    });
+
+    socket.on('messenger:typing', ({ conversationId, toUserId }) => {
+      if (!conversationId || !toUserId) return;
+      nsp.to(`user:${toUserId}`).emit('messenger:typing', {
+        conversationId,
+        fromUserId: userId,
+      });
+    });
+
+    // Odpojení
+    socket.on('disconnect', () => {
+      const entry = onlineUsers.get(userId);
+      if (!entry) return;
+      entry.sockets.delete(socket.id);
+
+      if (entry.sockets.size === 0) {
+        entry.lastSeen = new Date();
+        // broadcast offline
+        nsp.emit('messenger:presenceUpdate', {
+          userId,
+          online: false,
+          lastSeen: entry.lastSeen,
+        });
+      }
+    });
+  });
+}
+
+/**
+ * Snapshot presence pro rychlé zobrazení kdo je online
+ */
+function getPresenceSnapshot() {
+  const snapshot = [];
+  for (const [userId, entry] of onlineUsers.entries()) {
+    snapshot.push({
+      userId,
+      online: entry.sockets.size > 0,
+      lastSeen: entry.lastSeen,
+    });
+  }
+  return snapshot;
+}
+
+/**
+ * Helper – získat namespace /messenger (pro controller)
+ */
+function getMessengerNamespace() {
+  if (!ioInstance) return null;
+  return ioInstance.of('/messenger');
+}
+
+/**
+ * Emit nově vytvořené zprávy
+ * - pošle zprávu do roomky konverzace i oběma uživatelům
+ */
+export function emitNewMessage(messageDoc, conversation) {
+  const nsp = getMessengerNamespace();
+  if (!nsp || !messageDoc) return;
+
+  const payload = {
+    message: messageDoc,
+    conversationId: String(messageDoc.conversation),
+  };
+
+  const conv = conversation || null;
+
+  // Do roomky konverzace (kdo ji má otevřenou)
+  nsp.to(`conv:${payload.conversationId}`).emit('messenger:newMessage', payload);
+
+  // Do uživatelů
+  const participants = conv?.participants || [];
+  for (const p of participants) {
+    nsp.to(`user:${String(p)}`).emit('messenger:newMessage', payload);
+  }
+}
+
+/**
+ * Emit aktualizace konverzace (např. unread count, lastMessage)
+ */
+export function emitConversationUpdate(conversation) {
+  const nsp = getMessengerNamespace();
+  if (!nsp || !conversation) return;
+
+  const payload = {
+    conversationId: String(conversation._id),
+    conversation,
+  };
+
+  const participants = conversation.participants || [];
+  for (const p of participants) {
+    nsp.to(`user:${String(p)}`).emit('messenger:conversationUpdated', payload);
+  }
+}
+
+/**
+ * Emit read receipts – uživatel X přečetl zprávy v konverzaci Y
+ */
+export function emitMessagesRead({ conversationId, userId }) {
+  const nsp = getMessengerNamespace();
+  if (!nsp) return;
+
+  nsp.to(`conv:${conversationId}`).emit('messenger:messagesRead', {
+    conversationId,
+    userId,
+  });
+}

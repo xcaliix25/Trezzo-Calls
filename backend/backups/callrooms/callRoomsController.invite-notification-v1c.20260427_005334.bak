@@ -1,0 +1,416 @@
+import crypto from 'crypto'
+import CallRoom from '../models/call/CallRoom.js'
+
+// ---------------------------------------------------------
+// HELPERS
+// ---------------------------------------------------------
+const ALLOWED_ROOM_TYPES = ['audio', 'video', 'webinar', 'training']
+const ALLOWED_ROLES = ['host', 'moderator', 'speaker', 'listener']
+const DEFAULT_MAX_PARTICIPANTS = 50
+const HARD_MAX_PARTICIPANTS = 100
+
+function generateRoomId() {
+  return 'room_' + crypto.randomBytes(6).toString('hex')
+}
+
+function normalizeEmail(e) {
+  return String(e || '').trim().toLowerCase()
+}
+
+function currentUserId(req) {
+  return String(req?.user?.id || req?.user?._id || req?.user?.userId || '').trim()
+}
+
+function currentEmail(req) {
+  return normalizeEmail(req?.user?.email)
+}
+
+function cleanText(value, max = 160) {
+  return String(value || '').trim().slice(0, max)
+}
+
+function sanitizeRoomType(value) {
+  const type = String(value || '').trim().toLowerCase()
+  return ALLOWED_ROOM_TYPES.includes(type) ? type : 'video'
+}
+
+function sanitizeRole(value) {
+  const role = String(value || '').trim().toLowerCase()
+  return ALLOWED_ROLES.includes(role) ? role : 'listener'
+}
+
+function sanitizeMaxParticipants(value) {
+  const n = Number(value || DEFAULT_MAX_PARTICIPANTS)
+  if (!Number.isFinite(n)) return DEFAULT_MAX_PARTICIPANTS
+  return Math.max(2, Math.min(HARD_MAX_PARTICIPANTS, Math.round(n)))
+}
+
+function isParticipant(room, email) {
+  const e = normalizeEmail(email)
+  return !!e && Array.isArray(room?.participants) && room.participants.some(p => normalizeEmail(p?.email) === e)
+}
+
+function participantFor(room, email) {
+  const e = normalizeEmail(email)
+  return Array.isArray(room?.participants)
+    ? room.participants.find(p => normalizeEmail(p?.email) === e)
+    : null
+}
+
+function isHost(room, email) {
+  return normalizeEmail(room?.hostEmail) === normalizeEmail(email)
+}
+
+function canManageRoom(room, email) {
+  const p = participantFor(room, email)
+  const role = String(p?.role || '').toLowerCase()
+  return isHost(room, email) || role === 'host' || role === 'moderator'
+}
+
+function roomPayload(room) {
+  return { ok: true, room }
+}
+
+// ---------------------------------------------------------
+// CREATE ROOM
+// POST /api/calls/rooms
+// ---------------------------------------------------------
+export async function createRoom(req, res, next) {
+  try {
+    const email = currentEmail(req)
+    const userId = currentUserId(req)
+
+    if (!email || !userId) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const {
+      title,
+      description,
+      type,
+      maxParticipants,
+      scheduledFor,
+      context,
+      access
+    } = req.body || {}
+
+    const cleanAccess = access && typeof access === 'object'
+      ? {
+          isPrivate: access.isPrivate !== false,
+          inviteOnly: access.inviteOnly !== false,
+          password: access.password ? String(access.password).trim().slice(0, 120) : null
+        }
+      : {
+          isPrivate: true,
+          inviteOnly: true,
+          password: null
+        }
+
+    const room = await CallRoom.create({
+      roomId: generateRoomId(),
+      title: cleanText(title, 120),
+      description: cleanText(description, 600),
+      type: sanitizeRoomType(type),
+      hostUserId: userId,
+      hostEmail: email,
+      maxParticipants: sanitizeMaxParticipants(maxParticipants),
+      scheduledFor: scheduledFor || null,
+      context: context && typeof context === 'object' ? context : {},
+      access: cleanAccess,
+      participants: [
+        {
+          userId,
+          email,
+          role: 'host',
+          joinedAt: new Date(),
+          leftAt: null
+        }
+      ],
+      meta: {
+        lastUpdateAt: new Date(),
+        createdFrom: 'web'
+      }
+    })
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// GET MY ROOMS
+// GET /api/calls/rooms
+// ---------------------------------------------------------
+export async function getMyRooms(req, res, next) {
+  try {
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const rooms = await CallRoom.find({
+      $or: [
+        { hostEmail: email },
+        { 'participants.email': email }
+      ]
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+
+    return res.json({ ok: true, rooms })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// GET ROOM DETAIL
+// GET /api/calls/rooms/:roomId
+// ---------------------------------------------------------
+export async function getRoomDetail(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!isParticipant(room, email) && room.access?.isPrivate) {
+      return res.status(403).json({ ok: false, message: 'Access denied' })
+    }
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// ADD PARTICIPANT
+// POST /api/calls/rooms/:roomId/participants
+// ---------------------------------------------------------
+export async function addParticipant(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const actorEmail = currentEmail(req)
+    const { email, role } = req.body || {}
+    const targetEmail = normalizeEmail(email)
+
+    if (!actorEmail) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    if (!targetEmail) {
+      return res.status(400).json({ ok: false, message: 'Missing participant email' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canManageRoom(room, actorEmail)) {
+      return res.status(403).json({ ok: false, message: 'Only host or moderator can add participants' })
+    }
+
+    if (room.participants.length >= Number(room.maxParticipants || DEFAULT_MAX_PARTICIPANTS)) {
+      return res.status(409).json({ ok: false, message: 'Room participant limit reached' })
+    }
+
+    const exists = room.participants.some(p => normalizeEmail(p.email) === targetEmail)
+    if (exists) {
+      return res.json(roomPayload(room))
+    }
+
+    room.participants.push({
+      email: targetEmail,
+      role: sanitizeRole(role),
+      joinedAt: null,
+      leftAt: null
+    })
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// JOIN ROOM
+// POST /api/calls/rooms/:roomId/join
+// ---------------------------------------------------------
+export async function joinRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    let participant = participantFor(room, email)
+
+    if (!participant && room.access?.inviteOnly !== false) {
+      return res.status(403).json({ ok: false, message: 'Not invited' })
+    }
+
+    if (!participant) {
+      if (room.participants.length >= Number(room.maxParticipants || DEFAULT_MAX_PARTICIPANTS)) {
+        return res.status(409).json({ ok: false, message: 'Room participant limit reached' })
+      }
+
+      room.participants.push({
+        userId: currentUserId(req) || null,
+        email,
+        role: 'listener',
+        joinedAt: new Date(),
+        leftAt: null
+      })
+    } else {
+      participant.userId = participant.userId || currentUserId(req) || null
+      participant.joinedAt = new Date()
+      participant.leftAt = null
+    }
+
+    if (room.status === 'CREATED' || room.status === 'SCHEDULED') {
+      room.status = 'LIVE'
+      room.startedAt = room.startedAt || new Date()
+    }
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// LEAVE ROOM
+// POST /api/calls/rooms/:roomId/leave
+// ---------------------------------------------------------
+export async function leaveRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    const participant = participantFor(room, email)
+
+    if (participant) {
+      participant.leftAt = new Date()
+    }
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json({ ok: true, room })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// START ROOM
+// POST /api/calls/rooms/:roomId/start
+// ---------------------------------------------------------
+export async function startRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canManageRoom(room, email)) {
+      return res.status(403).json({ ok: false, message: 'Only host or moderator can start room' })
+    }
+
+    room.start()
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// END ROOM
+// POST /api/calls/rooms/:roomId/end
+// ---------------------------------------------------------
+export async function endRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canManageRoom(room, email)) {
+      return res.status(403).json({ ok: false, message: 'Only host or moderator can end room' })
+    }
+
+    room.end()
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}

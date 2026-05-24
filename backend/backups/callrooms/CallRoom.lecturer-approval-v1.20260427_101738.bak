@@ -1,0 +1,229 @@
+import mongoose from 'mongoose'
+
+const { Schema, model, models } = mongoose
+
+// ---------------------------------------------------------
+// ENUMS
+// ---------------------------------------------------------
+const ROOM_TYPES = ['audio', 'video', 'webinar', 'training']
+const ROOM_STATUSES = [
+  'CREATED',
+  'SCHEDULED',
+  'LIVE',
+  'ENDED',
+  'CANCELLED'
+]
+
+const PARTICIPANT_ROLES = [
+  'host',
+  'moderator',
+  'speaker',
+  'listener'
+]
+
+// ---------------------------------------------------------
+// PARTICIPANT SUBSCHEMA
+// ---------------------------------------------------------
+const participantSchema = new Schema({
+  userId: {
+    type: Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+    index: true
+  },
+
+  email: {
+    type: String,
+    required: true,
+    lowercase: true,
+    trim: true,
+    index: true
+  },
+
+  role: {
+    type: String,
+    enum: PARTICIPANT_ROLES,
+    default: 'listener'
+  },
+
+  joinedAt: {
+    type: Date,
+    default: null
+  },
+
+  leftAt: {
+    type: Date,
+    default: null
+  },
+
+  isMuted: {
+    type: Boolean,
+    default: false
+  },
+
+  isVideoEnabled: {
+    type: Boolean,
+    default: true
+  }
+
+}, { _id: false })
+
+// ---------------------------------------------------------
+// MAIN SCHEMA
+// ---------------------------------------------------------
+const callRoomSchema = new Schema({
+
+  // unikátní ID místnosti (použitelné pro socket room)
+  roomId: {
+    type: String,
+    required: true,
+    unique: true,
+    index: true
+  },
+
+  title: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+
+  description: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+
+  type: {
+    type: String,
+    enum: ROOM_TYPES,
+    default: 'video',
+    index: true
+  },
+
+  status: {
+    type: String,
+    enum: ROOM_STATUSES,
+    default: 'CREATED',
+    index: true
+  },
+
+  // host místnosti
+  hostUserId: {
+    type: Schema.Types.ObjectId,
+    ref: 'User',
+    required: true,
+    index: true
+  },
+
+  hostEmail: {
+    type: String,
+    required: true,
+    lowercase: true,
+    trim: true,
+    index: true
+  },
+
+  // účastníci
+  participants: {
+    type: [participantSchema],
+    default: []
+  },
+
+  // maximální počet lidí (pro školení)
+  maxParticipants: {
+    type: Number,
+    default: 50
+  },
+
+  // plánování
+  scheduledFor: {
+    type: Date,
+    default: null,
+    index: true
+  },
+
+  startedAt: {
+    type: Date,
+    default: null
+  },
+
+  endedAt: {
+    type: Date,
+    default: null
+  },
+
+  durationSeconds: {
+    type: Number,
+    default: 0
+  },
+
+  // napojení na marketplace / kontext
+  context: {
+    listingId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Listing',
+      default: null
+    },
+    threadId: {
+      type: String,
+      default: null
+    }
+  },
+
+  // bezpečnost / přístup
+  access: {
+    isPrivate: {
+      type: Boolean,
+      default: true
+    },
+    inviteOnly: {
+      type: Boolean,
+      default: true
+    },
+    password: {
+      type: String,
+      default: null
+    }
+  },
+
+  // technické meta
+  meta: {
+    lastUpdateAt: {
+      type: Date,
+      default: Date.now
+    },
+    createdFrom: {
+      type: String,
+      default: 'web'
+    }
+  }
+
+}, {
+  timestamps: true
+})
+
+// ---------------------------------------------------------
+// METHODS
+// ---------------------------------------------------------
+
+callRoomSchema.methods.start = function () {
+  this.status = 'LIVE'
+  this.startedAt = new Date()
+}
+
+callRoomSchema.methods.end = function () {
+  this.status = 'ENDED'
+  this.endedAt = new Date()
+
+  if (this.startedAt && this.endedAt) {
+    const diff = this.endedAt.getTime() - this.startedAt.getTime()
+    this.durationSeconds = Math.max(0, Math.round(diff / 1000))
+  }
+}
+
+// ---------------------------------------------------------
+// EXPORT
+// ---------------------------------------------------------
+
+export default models.CallRoom || model('CallRoom', callRoomSchema)
+

@@ -1,0 +1,267 @@
+import crypto from 'crypto'
+import CallRoom from '../models/call/CallRoom.js'
+
+// ---------------------------------------------------------
+// HELPERS
+// ---------------------------------------------------------
+function generateRoomId() {
+  return 'room_' + crypto.randomBytes(6).toString('hex')
+}
+
+function normalizeEmail(e) {
+  return String(e || '').trim().toLowerCase()
+}
+
+// ---------------------------------------------------------
+// CREATE ROOM
+// ---------------------------------------------------------
+export async function createRoom(req, res, next) {
+  try {
+    const user = req.user
+    const email = normalizeEmail(user?.email)
+
+    if (!email) {
+      return res.status(401).json({ message: 'Unauthorized' })
+    }
+
+    const {
+      title,
+      description,
+      type,
+      maxParticipants,
+      scheduledFor,
+      context
+    } = req.body || {}
+
+    const room = await CallRoom.create({
+      roomId: generateRoomId(),
+      title: title || '',
+      description: description || '',
+      type: type || 'video',
+      hostUserId: user.id,
+      hostEmail: email,
+      maxParticipants: Number(maxParticipants || 50),
+      scheduledFor: scheduledFor || null,
+      context: context || {},
+      participants: [
+        {
+          userId: user.id,
+          email,
+          role: 'host',
+          joinedAt: new Date()
+        }
+      ]
+    })
+
+    return res.json({
+      ok: true,
+      room
+    })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// GET MY ROOMS
+// ---------------------------------------------------------
+export async function getMyRooms(req, res, next) {
+  try {
+    const email = normalizeEmail(req.user?.email)
+
+    const rooms = await CallRoom.find({
+      $or: [
+        { hostEmail: email },
+        { 'participants.email': email }
+      ]
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+
+    return res.json({
+      ok: true,
+      rooms
+    })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// GET ROOM DETAIL
+// ---------------------------------------------------------
+export async function getRoomDetail(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = normalizeEmail(req.user?.email)
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ message: 'Room not found' })
+    }
+
+    const isParticipant = room.participants.some(p => p.email === email)
+
+    if (!isParticipant && room.access?.isPrivate) {
+      return res.status(403).json({ message: 'Access denied' })
+    }
+
+    return res.json({
+      ok: true,
+      room
+    })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// ADD PARTICIPANT
+// ---------------------------------------------------------
+export async function addParticipant(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const { email, role } = req.body || {}
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ message: 'Room not found' })
+    }
+
+    const exists = room.participants.some(p => p.email === normalizeEmail(email))
+    if (exists) {
+      return res.json({ ok: true, room })
+    }
+
+    room.participants.push({
+      email: normalizeEmail(email),
+      role: role || 'listener'
+    })
+
+    await room.save()
+
+    return res.json({
+      ok: true,
+      room
+    })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// JOIN ROOM
+// ---------------------------------------------------------
+export async function joinRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = normalizeEmail(req.user?.email)
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ message: 'Room not found' })
+    }
+
+    const participant = room.participants.find(p => p.email === email)
+
+    if (!participant) {
+      return res.status(403).json({ message: 'Not invited' })
+    }
+
+    participant.joinedAt = new Date()
+    await room.save()
+
+    return res.json({
+      ok: true,
+      room
+    })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// LEAVE ROOM
+// ---------------------------------------------------------
+export async function leaveRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = normalizeEmail(req.user?.email)
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ message: 'Room not found' })
+    }
+
+    const participant = room.participants.find(p => p.email === email)
+
+    if (participant) {
+      participant.leftAt = new Date()
+    }
+
+    await room.save()
+
+    return res.json({
+      ok: true
+    })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// START ROOM
+// ---------------------------------------------------------
+export async function startRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ message: 'Room not found' })
+    }
+
+    room.start()
+    await room.save()
+
+    return res.json({ ok: true, room })
+
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// END ROOM
+// ---------------------------------------------------------
+export async function endRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ message: 'Room not found' })
+    }
+
+    room.end()
+    await room.save()
+
+    return res.json({ ok: true, room })
+
+  } catch (err) {
+    next(err)
+  }
+}
+

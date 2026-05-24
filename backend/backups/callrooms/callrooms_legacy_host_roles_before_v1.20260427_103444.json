@@ -1,0 +1,272 @@
+[
+  {
+    "_id": "69ee721a249e8a56c14ed84a",
+    "roomId": "room_8fe4f21b1ac0",
+    "title": "🔥 REAL ROOM OK",
+    "description": "",
+    "type": "video",
+    "status": "CREATED",
+    "hostUserId": "6956e8b6f60bdb236f2a815e",
+    "hostEmail": "caldos@seznam.cz",
+    "participants": [
+      {
+        "userId": "6956e8b6f60bdb236f2a815e",
+        "email": "caldos@seznam.cz",
+        "role": "host",
+        "joinedAt": "2026-04-26T20:14:18.009Z",
+        "leftAt": null,
+        "isMuted": false,
+        "isVideoEnabled": true
+      }
+    ],
+    "maxParticipants": 10,
+    "scheduledFor": null,
+    "startedAt": null,
+    "endedAt": null,
+    "durationSeconds": 0,
+    "context": {
+      "listingId": null,
+      "threadId": null
+    },
+    "access": {
+      "isPrivate": true,
+      "inviteOnly": true,
+      "password": null
+    },
+    "meta": {
+      "lastUpdateAt": "2026-04-26T20:14:18.009Z",
+      "createdFrom": "web"
+    },
+    "createdAt": "2026-04-26T20:14:18.010Z",
+    "updatedAt": "2026-04-26T20:14:18.010Z",
+    "__v": 0
+  },
+  {
+    "_id": "69ee92d2e03858b9de8b184d",
+    "roomId": "room_ff60b81b80fe",
+    "title": "Trezzo video meeting",
+    "description": "",
+    "type": "video",
+    "status": "LIVE",
+    "hostUserId": "6956e8b6f60bdb236f2a815e",
+    "hostEmail": "caldos@seznam.cz",
+    "participants": [
+      {
+        "userId": "6956e8b6f60bdb236f2a815e",
+        "email": "caldos@seznam.cz",
+        "role": "host",
+        "joinedAt": "2026-04-26T22:34:02.879Z",
+        "leftAt": "2026-04-27T07:24:00.845Z",
+        "isMuted": false,
+        "isVideoEnabled": true
+      },
+      {
+        "userId": null,
+        "email": "biz@test.trezzo",
+        "role": "listener",
+        "joinedAt": null,
+        "leftAt": null,
+        "isMuted": false,
+        "isVideoEnabled": true
+      }
+    ],
+    "maxParticipants": 10,
+    "scheduledFor": null,
+    "startedAt": "2026-04-26T22:34:02.608Z",
+    "endedAt": null,
+    "durationSeconds": 0,
+    "context": {
+      "listingId": null,
+      "threadId": null
+    },
+    "access": {
+      "isPrivate": true,
+      "inviteOnly": true,
+      "password": null
+    },
+    "meta": {
+      "lastUpdateAt": "2026-04-27T07:24:00.846Z",
+      "createdFrom": "web"
+    },
+    "createdAt": "2026-04-26T22:33:54.601Z",
+    "updatedAt": "2026-04-27T07:24:00.848Z",
+    "__v": 1
+  },
+  {
+    "_id": "69ef0f2a73fb747f16af100c",
+    "roomId": "room_b8e1a1bfbff1",
+    "title": "Trezzo video meeting",
+    "description": "",
+    "type": "video",
+    "status": "CREATED",
+    "hostUserId": "6956e8b6f60bdb236f2a815e",
+    "hostEmail": "caldos@seznam.cz",
+    "participants": [
+      {
+        "userId": "6956e8b6f60bdb236f2a815e",
+        "email": "caldos@seznam.cz",
+        "role": "host",
+        "joinedAt": "2026-04-27T07:24:26.934Z",
+        "leftAt": null,
+        "isMuted": false,
+        "isVideoEnabled": true
+      }
+    ],
+    "maxParticipants": 10,
+    "scheduledFor": null,
+    "startedAt": null,
+    "endedAt": null,
+    "durationSeconds": 0,
+    "context": {
+      "listingId": null,
+      "threadId": null
+    },
+    "access": {
+      "isPrivate": true,
+      "inviteOnly": true,
+      "password": null
+    },
+    "meta": {
+      "lastUpdateAt": "2026-04-27T07:24:26.934Z",
+      "createdFrom": "web"
+    },
+    "createdAt": "2026-04-27T07:24:26.935Z",
+    "updatedAt": "2026-04-27T07:24:26.935Z",
+    "__v": 0
+  },
+  {
+    "_id": "69ef0f2e73fb747f16af100f",
+    "roomId": "room_31dd0b7d3e10",
+    "title": "Trezzo video meeting",
+    "description": "",
+    "type": "video",
+    "status": "CREATED",
+    "hostUserId": "6956e8b6f60bdb236f2a815e",
+    "hostEmail": "caldos@seznam.cz",
+    "participants": [
+      {
+        "userId": "6956e8b6f60bdb236f2a815e",
+        "email": "caldos@seznam.cz",
+        "role": "host",
+        "joinedAt": "2026-04-27T07:24:30.078Z",
+        "leftAt": null,
+        "isMuted": false,
+        "isVideoEnabled": true
+      }
+    ],
+    "maxParticipants": 10,
+    "scheduledFor": null,
+    "startedAt": null,
+    "endedAt": null,
+    "durationSeconds": 0,
+    "context": {
+      "listingId": null,
+      "threadId": null
+    },
+    "access": {
+      "isPrivate": true,
+      "inviteOnly": true,
+      "password": null
+    },
+    "meta": {
+      "lastUpdateAt": "2026-04-27T07:24:30.078Z",
+      "createdFrom": "web"
+    },
+    "createdAt": "2026-04-27T07:24:30.078Z",
+    "updatedAt": "2026-04-27T07:24:30.078Z",
+    "__v": 0
+  },
+  {
+    "_id": "69ef0f5a73fb747f16af1024",
+    "roomId": "room_15aed85aaed5",
+    "title": "Trezzo video meeting",
+    "description": "",
+    "type": "video",
+    "status": "LIVE",
+    "hostUserId": "6956e8b6f60bdb236f2a815e",
+    "hostEmail": "caldos@seznam.cz",
+    "participants": [
+      {
+        "userId": "6956e8b6f60bdb236f2a815e",
+        "email": "caldos@seznam.cz",
+        "role": "host",
+        "joinedAt": "2026-04-27T08:03:10.356Z",
+        "leftAt": "2026-04-27T08:03:23.013Z",
+        "isMuted": false,
+        "isVideoEnabled": true
+      }
+    ],
+    "maxParticipants": 10,
+    "scheduledFor": null,
+    "startedAt": "2026-04-27T07:25:46.487Z",
+    "endedAt": null,
+    "durationSeconds": 0,
+    "context": {
+      "listingId": null,
+      "threadId": null
+    },
+    "access": {
+      "isPrivate": true,
+      "inviteOnly": true,
+      "password": null
+    },
+    "meta": {
+      "lastUpdateAt": "2026-04-27T08:03:23.013Z",
+      "createdFrom": "web"
+    },
+    "createdAt": "2026-04-27T07:25:14.858Z",
+    "updatedAt": "2026-04-27T08:03:23.013Z",
+    "__v": 0
+  },
+  {
+    "_id": "69ef190573fb747f16af1358",
+    "roomId": "room_5f7a4414924a",
+    "title": "Trezzo video meeting",
+    "description": "",
+    "type": "video",
+    "status": "LIVE",
+    "hostUserId": "6956e8b6f60bdb236f2a815e",
+    "hostEmail": "caldos@seznam.cz",
+    "participants": [
+      {
+        "userId": "6956e8b6f60bdb236f2a815e",
+        "email": "caldos@seznam.cz",
+        "role": "host",
+        "joinedAt": "2026-04-27T08:06:34.482Z",
+        "leftAt": null,
+        "isMuted": false,
+        "isVideoEnabled": true
+      },
+      {
+        "userId": "693db0ef0057431fc6ca87dd",
+        "email": "biz@test.trezzo",
+        "role": "listener",
+        "joinedAt": null,
+        "leftAt": null,
+        "isMuted": false,
+        "isVideoEnabled": true
+      }
+    ],
+    "maxParticipants": 10,
+    "scheduledFor": null,
+    "startedAt": "2026-04-27T08:06:34.092Z",
+    "endedAt": null,
+    "durationSeconds": 0,
+    "context": {
+      "listingId": null,
+      "threadId": null
+    },
+    "access": {
+      "isPrivate": true,
+      "inviteOnly": true,
+      "password": null
+    },
+    "meta": {
+      "lastUpdateAt": "2026-04-27T08:07:17.879Z",
+      "createdFrom": "web"
+    },
+    "createdAt": "2026-04-27T08:06:29.239Z",
+    "updatedAt": "2026-04-27T08:07:17.879Z",
+    "__v": 1
+  }
+]

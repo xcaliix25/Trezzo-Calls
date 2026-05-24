@@ -1,0 +1,64 @@
+import express from 'express'
+
+import {
+  createRoom,
+  getMyRooms,
+  getRoomDetail,
+  addParticipant,
+  joinRoom,
+  leaveRoom,
+  startRoom,
+  endRoom
+} from '../controllers/callRoomsController.js'
+
+const router = express.Router()
+
+// ---------------------------------------------------------
+// CREATE ROOM
+// POST /api/call-rooms
+// ---------------------------------------------------------
+router.post('/', createRoom)
+
+// ---------------------------------------------------------
+// GET MY ROOMS
+// GET /api/call-rooms
+// ---------------------------------------------------------
+router.get('/', getMyRooms)
+
+// ---------------------------------------------------------
+// GET ROOM DETAIL
+// GET /api/call-rooms/:roomId
+// ---------------------------------------------------------
+router.get('/:roomId', getRoomDetail)
+
+// ---------------------------------------------------------
+// ADD PARTICIPANT
+// POST /api/call-rooms/:roomId/participants
+// ---------------------------------------------------------
+router.post('/:roomId/participants', addParticipant)
+
+// ---------------------------------------------------------
+// JOIN ROOM
+// POST /api/call-rooms/:roomId/join
+// ---------------------------------------------------------
+router.post('/:roomId/join', joinRoom)
+
+// ---------------------------------------------------------
+// LEAVE ROOM
+// POST /api/call-rooms/:roomId/leave
+// ---------------------------------------------------------
+router.post('/:roomId/leave', leaveRoom)
+
+// ---------------------------------------------------------
+// START ROOM
+// POST /api/call-rooms/:roomId/start
+// ---------------------------------------------------------
+router.post('/:roomId/start', startRoom)
+
+// ---------------------------------------------------------
+// END ROOM
+// POST /api/call-rooms/:roomId/end
+// ---------------------------------------------------------
+router.post('/:roomId/end', endRoom)
+
+export default router

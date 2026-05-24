@@ -1,0 +1,3711 @@
+// ~/Desktop/trezzo_marketplace/backend/server.js
+// ---------------------------------------------------------
+//  Trezzo backend – ULTRA FULL v4.0 (COPY/PASTE FULL FILE)
+//  (PROD-FIRST + CSRF + FREE/PLUS/BIZ/ADMIN – FREE-FIRST REGISTRACE)
+//  - ESM + Socket.IO (hovory / signalling)
+//  - Hybrid MVP: file-based storage + Mongo (auth přes Mongo router, legacy endpoints zachované)
+//  - Kyberbezpečnost: helmet, rate limit, CSRF, sanitizace, lockout, audit log
+//  - Modulární routery (FREE/PLUS/BIZ/ADMIN, affiliate, funnels, digital…)
+//  - Health, readiness, public config, maintenance mód, graceful shutdown
+// ---------------------------------------------------------
+
+// -----------------------------------------------------------------------------
+// SSoT Mongo health snapshot (used by /health and /health/ready)
+// -----------------------------------------------------------------------------
+import { ENV, ORIGINS } from "./env/ssotEnv.js";
+
+function getMongoHealth() {
+  const st = mongoState();
+  const rs = Number(st?.readyState ?? -1);
+  const status =
+    rs === 1
+      ? "connected"
+      : rs === 2
+        ? "connecting"
+        : rs === 3
+          ? "disconnecting"
+          : "disconnected";
+  return {
+    status,
+    readyState: rs,
+    dbName: st?.dbName ?? null,
+    host: st?.host ?? null,
+  };
+}
+
+// import { connectDB, gracefulMongoShutdown, getMongoStatus } from './config/db.js'
+
+// (deprecated) using env/mongo.js SSoT instead
+import securityRoutes from "./routes/securityRoutes.js";
+import path from "path";
+import fs from "fs/promises";
+import http from "http";
+import os from "os";
+import crypto from "crypto";
+import express from "express";
+import { config } from "./config/index.js";
+import cors from "cors";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import cookieParser from "cookie-parser";
+import mongoSanitize from "express-mongo-sanitize";
+import xssClean from "xss-clean";
+import hpp from "hpp";
+import compression from "compression";
+import jwt from "jsonwebtoken";
+import { fileURLToPath } from "url";
+import {
+  authenticateToken,
+  attachUser,
+  requireVerifiedUser,
+  requireRole,
+  require2FA,
+} from "./middleware/authMiddleware.js";
+
+/* TM_DEV_BYPASS_ADMIN_2FA_SSOT_V4
+ * DEV-only bypass for ADMIN 2FA on ssotAdminRoutes (admin SSoT).
+ * Enable with: TM_DEV_BYPASS_ADMIN_2FA=1 (NEVER in prod).
+ */
+function require2FAAdmin(req, res, next) {
+  if (process.env.TM_DEV_BYPASS_ADMIN_2FA === "1") return next();
+  return require2FA(req, res, next);
+}
+
+/* TM_ATTACH_ADMIN_SETTINGS_SSOT_V1
+ * Attach Admin Settings SSoT onto request:
+ *   req.ssot.admin.settings  (from key: admin.settings.v1)
+ * Small in-memory TTL cache to avoid DB hit per request.
+ */
+const __TM_ADMIN_SETTINGS_KEY = "admin.settings.v1";
+const __tmAdminSettingsCache = { loadedAt: 0, settings: null, etag: null };
+const __TM_ADMIN_SETTINGS_TTL_MS = Number(
+  process.env.TM_ADMIN_SETTINGS_TTL_MS || 3000,
+);
+
+async function __tmGetAdminSettingsCached() {
+  const now = Date.now();
+  if (
+    __tmAdminSettingsCache.settings &&
+    now - (__tmAdminSettingsCache.loadedAt || 0) < __TM_ADMIN_SETTINGS_TTL_MS
+  ) {
+    return __tmAdminSettingsCache;
+  }
+  const defaults = {};
+  const row = await getSSoTConfig(__TM_ADMIN_SETTINGS_KEY, {
+    defaults,
+    ttlMs: 0,
+  });
+  const settings = row && typeof row === "object" ? row : {};
+  const etag = crypto
+    .createHash("sha1")
+    .update(JSON.stringify(settings))
+    .digest("hex");
+  __tmAdminSettingsCache.loadedAt = now;
+  __tmAdminSettingsCache.settings = settings;
+  __tmAdminSettingsCache.etag = etag;
+  return __tmAdminSettingsCache;
+}
+
+function attachAdminSettingsSSoT(req, res, next) {
+  Promise.resolve()
+    .then(() => __tmGetAdminSettingsCached())
+    .then((c) => {
+      req.ssot = req.ssot && typeof req.ssot === "object" ? req.ssot : {};
+      req.ssot.admin =
+        req.ssot.admin && typeof req.ssot.admin === "object"
+          ? req.ssot.admin
+          : {};
+      req.ssot.admin.settings = c && c.settings ? c.settings : {};
+      req.ssot.admin.settingsEtag = c && c.etag ? c.etag : null;
+      return next();
+    })
+    .catch((_e) => next());
+}
+/* /TM_ATTACH_ADMIN_SETTINGS_SSOT_V1 */
+import { requestLogger } from "./middleware/loggerMiddleware.js";
+import {
+  apiNotFound,
+  globalErrorHandler,
+} from "./middleware/errorMiddleware.js";
+import {
+  csrfProtection,
+  CSRF_ENABLED,
+  CSRF_COOKIE_NAME,
+  CSRF_HEADER_NAME,
+} from "./middleware/csrfProtection.js";
+import { normalizeEmail } from "./utils/normalizeEmail.js";
+import { canUserDoInChat } from "./utils/chatPermissions.js";
+import { appendAuditEvent } from "./controllers/adminAuditController.js";
+import {
+  sendPasswordResetEmail,
+  sendSecurityAlertEmail,
+  sendEmailVerificationEmail,
+} from "./utils/emailService.js";
+import {
+  hashPassword,
+  verifyPassword,
+  validatePasswordStrength,
+  needsRehash,
+} from "./utils/passwordUtils.js";
+import brandingRoutes from "./routes/brandingRoutes.js";
+import activityRoutes from "./routes/activityRoutes.js";
+import twoFARoutes from "./routes/twoFARoutes.js";
+import stripeRoutes from "./routes/stripeRoutes.js";
+import listingRoutes from "./routes/listingRoutes.js";
+import publicListingRoutes from "./routes/publicListingRoutes.js";
+import categoryRoutes from "./routes/categoryRoutes.js";
+import globalSearchRoutes from "./routes/globalSearchRoutes.js";
+import affiliateRoutes, {
+  publicAffiliateRouter,
+} from "./routes/affiliateRoutes.js";
+import flixyRoutes, { publicFlixyRouter } from "./routes/flixyRoutes.js";
+import {
+  startFlixyScheduler,
+  stopFlixyScheduler,
+} from "./jobs/flixyPublishScheduled.job.js";
+import {
+  startAudioRenderWorker,
+  stopAudioRenderWorker,
+} from "./jobs/audioRenderWorker.job.js";
+import digitalRoutes, { publicDigitalRouter } from "./routes/digitalRoutes.js";
+import dashboardRoutes from "./routes/dashboardRoutes.js";
+// FUNNELS gated: loaded lazily only when DATABASE_URL is real postgres (see mounts section below)
+// import funnelRoutes, { publicFunnelRouter } from "./routes/funnelRoutes.js";
+import walletRoutes from "./routes/walletRoutes.js";
+import manualPaymentsRoutes from "./routes/manualPaymentsRoutes.js";
+import authRoutes from "./routes/authRoutes.js";
+import * as PasswordResetController from "./controllers/passwordResetController.js";
+import apiRouter from "./routes/index.js";
+import freeAccountRoutes from "./routes/free/freeAccountRoutes.js";
+import freeFunnelsRoutes from "./routes/free/freeFunnelsRoutes.js";
+import plusAccountRoutes from "./routes/account/plusRoutes.js";
+import stripeCompatRoutes from "./routes/compat/stripeCompatRoutes.js";
+import activityCompatRoutes from "./routes/compat/activityCompatRoutes.js";
+import dashboardPlusCompatRoutes from "./routes/compat/dashboardPlusCompatRoutes.js";
+import digitalOrdersCompatRoutes from "./routes/compat/digitalOrdersCompatRoutes.js";
+import ordersCompatRoutes from "./routes/compat/ordersCompatRoutes.js";
+import plusDigitalRoutes from "./routes/plus/digitalRoutes.js";
+import bizLedgerRoutes from "./routes/biz/bizLedgerRoutes.js";
+import bizSettingsRoutes from "./routes/biz/bizSettingsRoutes.js";
+import bizPipelineRoutes from "./routes/biz/bizPipelineRoutes.js";
+import bizScoringRoutes from "./routes/biz/bizScoringRoutes.js";
+import bizTeamRoutes from "./routes/biz/bizTeamRoutes.js";
+import bizDashboardRoutes from "./routes/biz/bizDashboardRoutes.js";
+import bizActivityRoutes from "./routes/biz/bizActivityRoutes.js";
+import bizAnalyticsRoutes from "./routes/biz/bizAnalyticsRoutes.js";
+import bizBrandingRoutes from "./routes/biz/bizBrandingRoutes.js";
+import bizCalendarRoutes from "./routes/biz/bizCalendarRoutes.js";
+import bizCrmRoutes from "./routes/biz/bizCrmRoutes.js";
+import bizLeadsRoutes from "./routes/biz/bizLeadsRoutes.js";
+import bizTasksRoutes from "./routes/biz/bizTasksRoutes.js";
+import bizNotesRoutes from "./routes/biz/bizNotesRoutes.js";
+import bizRemindersRoutes from "./routes/biz/bizRemindersRoutes.js";
+import userRoutes from "./routes/userRoutes.js";
+import workPersonalDocumentsRoutes from "./routes/workPersonalDocumentsRoutes.js";
+import workJobsRoutes from "./routes/workJobsRoutes.js";
+import adminRoutes from "./routes/adminRoutes.js";
+import ssotAdminRoutes from "./routes/admin/ssotAdminRoutes.js";
+import ssotRoutes from "./routes/ssotRoutes.js";
+import { getSSoTConfig } from "./services/ssot/ssotConfigService.js";
+import adminAuditRoutes from "./routes/admin/adminAuditRoutes.js";
+import adminPaymentsRoutes from "./routes/admin/adminPaymentsRoutes.js";
+import platformConfigRoutes from "./routes/admin/platformConfigRoutes.js";
+import adminDashboardRoutes from "./routes/admin/adminDashboardRoutes.js";
+import messengerRoutes from "./routes/messengerRoutes.js";
+import messengerCloudRoutes from "./routes/messengerCloudRoutes.js";
+import requestIdMiddleware from "./middleware/requestIdMiddleware.js";
+import AdminAuditLog from "./models/admin/AdminAuditLog.js";
+import { blockBannedUser } from "./middleware/blockBannedUser.js";
+import callRoutes from "./routes/callRoutes.js";
+import aiListingRoutes from "./routes/aiListingRoutes.js";
+import orderRoutes from "./routes/orderRoutes.js";
+import digitalPurchaseRoutes from "./routes/digitalPurchaseRoutes.js";
+import socialRoutes from "./routes/socialRoutes.js";
+import brandTrafficRoutes from "./routes/brandTrafficRoutes.js";
+import { initSocketServer } from "./socket/socketServer.js";
+import accountRoutes from "./routes/accountRoutes.js";
+import apiRoutes from "./routes/apiRoutes.js";
+import plusDashboardRoutes from "./routes/plus/plusDashboardRoutes.js";
+import monetizationRoutes from "./routes/monetizationRoutes.js";
+import limitsRoutes from "./routes/limitsRoutes.js";
+import canvasRoutes, { publicCanvasRouter } from "./routes/canvasRoutes.js";
+import canvasV1Routes, {
+  publicCanvasV1Router,
+} from "./routes/v1/canvasRoutes.v1.js";
+import {
+  adminCanvasTemplatesV1Router,
+  publicCanvasTemplatesV1Router,
+} from "./routes/v1/canvasTemplates.v1.js";
+import pricingRoutes from "./routes/pricingRoutes.js";
+import storyRoutes from "./routes/storyRoutes.js";
+import followRoutes from "./routes/followRoutes.js";
+import friendRoutes from "./routes/friendRoutes.js";
+import notificationRoutes from "./routes/notificationRoutes.js";
+
+import {
+  connectMongo,
+  installMongoShutdownHandlers,
+  mongoState,
+} from "./env/mongo.js";
+import { ok, authRequired } from "./utils/httpResponse.js";
+import v1Routes from "./routes/v1/index.js";
+import publicV1Routes from "./routes/v1/public.v1.js";
+import { API_V1 } from "./ssot/api.js";
+import { stripeWebhook } from "./controllers/stripeWebhookV1Controller.js";
+import { reconcileDigitalOrderPayment } from "./controllers/digitalOrdersV1Controller.js";
+
+import paymentsV2Routes from "./routes/paymentsV2Routes.js";
+import bizAccountCompatRoutes from "./routes/account/bizAccountCompatRoutes.js";
+import adminDevSeedRoutes from "./routes/adminDevSeedRoutes.js";
+import walletCompatRoutes from "./routes/compat/walletCompatRoutes.js";
+
+import marketV1Routes from "./routes/v1/marketRoutes.js";
+// ZÁKLADNÍ IMPORTY (ESM)
+
+// Vlastní middleware
+
+// CSRF middleware (centralizovaný – respektuje DEV/PROD a výjimky)
+
+// Helpery
+
+// Admin audit helper
+
+// E-maily (legacy utils – používá se v auth flow)
+
+// ✅ Password utils (sjednocení hash/verify/policy)
+
+// Modulární routery – core
+
+// ✅ NOVÉ – auth router napojený na Mongo authController
+
+// FREE účet
+
+// PLUS účet
+
+// BIZ routery – core
+
+// BIZ workspace moduly
+
+// USER / ADMIN routes
+
+// Legacy admin routery
+
+// Messenger + hovory
+
+// AI listing helper
+
+// OBJEDNÁVKY + DIGITÁLNÍ NÁKUPY – routery
+
+// Socket.IO server (signalling pro hovory)
+
+// ESM __dirname / __filename
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// NAČTENÍ .env
+console.log("🟢 Spouštím Trezzo backend (ULTRA FULL v4.0 – COPY/PASTE)…");
+
+// KONFIGURACE A KONSTANTY
+const NODE_ENV = config.runtime.nodeEnv;
+const IS_PROD = config.runtime.isProd;
+const IS_DEV = config.runtime.isDev;
+
+const PORT = config.port;
+const APP_VERSION = ENV.APP_VERSION || "1.0.0";
+const INSTANCE_NAME = config.runtime.instanceName;
+// JWT / auth (legacy token generation v server.js – necháváme kompatibilní)
+const JWT_SECRET = config.secrets.jwtSecret;
+const JWT_EXPIRES_IN = ENV.JWT_EXPIRES_IN || "1d";
+
+// Brute-force / lockout (legacy file-based auth)
+
+const MAX_FAILED_LOGIN = Number(ENV.MAX_FAILED_LOGIN || 5);
+const LOCKOUT_WINDOW_MINUTES = Number(ENV.LOCKOUT_WINDOW_MINUTES || 15);
+const LOCKOUT_DURATION_MINUTES = Number(ENV.LOCKOUT_DURATION_MINUTES || 15);
+
+const USE_LEGACY_FILE_AUTH = !!ENV.USE_LEGACY_FILE_AUTH;
+// Cookies (globální nastavení)
+const COOKIE_DOMAIN = ENV.COOKIE_DOMAIN || "localhost";
+const COOKIE_SECURE =
+  String(ENV.COOKIE_SECURE ?? (IS_PROD ? "true" : "false")).toLowerCase() ===
+  "true";
+const COOKIE_SAME_SITE = ENV.COOKIE_SAME_SITE || (IS_PROD ? "strict" : "lax");
+
+// CSRF (SSoT): hodnoty bere server výhradně z ./middleware/csrfProtection.js
+
+// Logování
+const LOG_LEVEL = ENV.LOG_LEVEL;
+const REQUEST_LOGS = !!ENV.REQUEST_LOGS;
+// CORS / socket
+const CORS_ORIGIN = ORIGINS.cors;
+const SOCKET_ORIGIN = ORIGINS.socket;
+
+// FRONTEND URL
+const FRONTEND_URL = config.public.frontendUrl;
+
+// API prefix
+const API_PREFIX = "/api";
+// Rate limit hodnoty
+const RATE_LIMIT_API = Number(ENV.RATE_LIMIT_API || 200);
+const RATE_LIMIT_AUTH = Number(ENV.RATE_LIMIT_AUTH || 20);
+const RATE_LIMIT_PAYMENTS = Number(ENV.RATE_LIMIT_PAYMENTS || 50);
+
+// Feature flagy
+const ENABLE_AI_LISTING_HELPER =
+  String(ENV.ENABLE_AI_LISTING_HELPER ?? "true").toLowerCase() !== "false";
+
+const ENABLE_CATEGORIES_MODULE =
+  String(ENV.ENABLE_CATEGORIES_MODULE ?? "true").toLowerCase() !== "false";
+
+const ENABLE_TEST_USERS =
+  String(ENV.ENABLE_TEST_USERS ?? "false").toLowerCase() === "true";
+
+// FREE-FIRST / REGISTRAČNÍ NASTAVENÍ
+const ALL_ACCOUNT_TYPES = ["FREE", "PLUS", "BIZ", "ADMIN"];
+const DEFAULT_ACCOUNT_TYPE = (ENV.DEFAULT_ACCOUNT_TYPE || "FREE").toUpperCase();
+const ALLOW_REGISTER_ACCOUNT_TYPES = (
+  ENV.ALLOW_REGISTER_ACCOUNT_TYPES || "FREE"
+)
+  .split(",")
+  .map((t) => t.trim().toUpperCase())
+  .filter((t) => ALL_ACCOUNT_TYPES.includes(t));
+
+const PUBLIC_REGISTER_TYPES =
+  ALLOW_REGISTER_ACCOUNT_TYPES.length > 0
+    ? ALLOW_REGISTER_ACCOUNT_TYPES
+    : ["FREE"];
+
+// Další env info
+const DATA_DIR = ENV.DATA_DIR
+  ? path.isAbsolute(ENV.DATA_DIR)
+    ? ENV.DATA_DIR
+    : path.join(__dirname, ENV.DATA_DIR)
+  : path.join(__dirname, "data");
+
+const DEFAULT_CURRENCY = ENV.DEFAULT_CURRENCY || "CZK";
+const SUPPORTED_CURRENCIES = (ENV.SUPPORTED_CURRENCIES || "CZK,EUR,USD")
+  .split(",")
+  .map((c) => c.trim())
+  .filter(Boolean);
+
+const DEFAULT_LOCALE = ENV.DEFAULT_LOCALE || "cs-CZ";
+const DEFAULT_TIMEZONE = ENV.DEFAULT_TIMEZONE || "Europe/Prague";
+
+// Cesty k souborům (file-based storage)
+const USERS_FILE = path.join(DATA_DIR, "users.json");
+const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
+const CHAT_FILES = {
+  FREE: path.join(DATA_DIR, "chat_free.json"),
+  PLUS: path.join(DATA_DIR, "chat_plus.json"),
+  BIZ: path.join(DATA_DIR, "chat_biz.json"),
+  ADMIN: path.join(DATA_DIR, "chat_admin.json"),
+};
+const CATEGORIES_FILE = path.join(DATA_DIR, "categories.json");
+const CARTS_FILE = path.join(DATA_DIR, "carts.json");
+const ORDERS_FILE = path.join(DATA_DIR, "orders.json");
+
+const ACCOUNT_TYPES = ALL_ACCOUNT_TYPES;
+const SIMPLE_CHAT_MAX_MESSAGE_LENGTH = 2000;
+
+const PUBLIC_BASE_URL = IS_PROD ? FRONTEND_URL : `http://localhost:${PORT}`;
+const PUBLIC_SOCKET_URL = IS_PROD
+  ? SOCKET_ORIGIN
+  : `ws://localhost:${PORT}/calls`;
+
+const SERVER_STARTED_AT = new Date();
+
+const PUBLIC_CONFIG = {
+  appVersion: APP_VERSION,
+  env: NODE_ENV,
+  instance: INSTANCE_NAME,
+  apiPrefix: API_PREFIX,
+  frontendUrl: FRONTEND_URL,
+  corsOrigin: CORS_ORIGIN,
+  socketOrigin: SOCKET_ORIGIN,
+  defaultCurrency: DEFAULT_CURRENCY,
+  supportedCurrencies: SUPPORTED_CURRENCIES,
+  defaultLocale: DEFAULT_LOCALE,
+  defaultTimezone: DEFAULT_TIMEZONE,
+  freeFirst: {
+    defaultAccountType: DEFAULT_ACCOUNT_TYPE,
+    publicRegisterTypes: PUBLIC_REGISTER_TYPES,
+  },
+  featureFlags: {
+    ENABLE_AI_LISTING_HELPER,
+    ENABLE_CATEGORIES_MODULE,
+  },
+};
+
+// HELPERY – LOGGING / IP / USER-AGENT / TEXT
+function logDebug(...args) {
+  if (LOG_LEVEL === "debug") console.log("[DEBUG]", ...args);
+}
+
+function getClientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.length > 0)
+    return xff.split(",")[0].trim();
+  return req.socket?.remoteAddress || "unknown";
+}
+
+function getUserAgent(req) {
+  return req.headers["user-agent"] || "unknown";
+}
+
+function normalizeText(str) {
+  if (!str || typeof str !== "string") return "";
+  return str.trim().replace(/\s+/g, " ");
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function minutesFromNow(minutes) {
+  return new Date(Date.now() + minutes * 60 * 1000).toISOString();
+}
+
+// POMOCNÉ FUNKCE PRO PRÁCI SE SOUBORY
+async function ensureDataDir() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+
+  const filesToInit = [
+    USERS_FILE,
+    SESSIONS_FILE,
+    CHAT_FILES.FREE,
+    CHAT_FILES.PLUS,
+    CHAT_FILES.BIZ,
+    CHAT_FILES.ADMIN,
+    CATEGORIES_FILE,
+    CARTS_FILE,
+    ORDERS_FILE,
+  ];
+
+  for (const file of filesToInit) {
+    try {
+      await fs.access(file);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        await fs.writeFile(file, JSON.stringify([], null, 2), "utf-8");
+        console.log(`📄 Vytvořen soubor: ${file}`);
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+async function readJsonSafe(filePath, defaultValue = []) {
+  try {
+    const content = await fs.readFile(filePath, "utf-8");
+    if (!content.trim()) return defaultValue;
+    return JSON.parse(content);
+  } catch (err) {
+    if (err?.code === "ENOENT") return defaultValue;
+    console.error(`❌ Chyba čtení souboru ${filePath}:`, err);
+    throw err;
+  }
+}
+
+async function writeJsonSafe(filePath, data) {
+  await fs.writeFile(filePath, JSON.stringify(data, null, 2), "utf-8");
+}
+
+async function loadUsersArray() {
+  await ensureDataDir();
+  const users = await readJsonSafe(USERS_FILE, []);
+  return Array.isArray(users) ? users : [];
+}
+
+async function loadSessionsArray() {
+  await ensureDataDir();
+  const sessions = await readJsonSafe(SESSIONS_FILE, []);
+  return Array.isArray(sessions) ? sessions : [];
+}
+
+async function loadCartsArray() {
+  await ensureDataDir();
+  const carts = await readJsonSafe(CARTS_FILE, []);
+  return Array.isArray(carts) ? carts : [];
+}
+
+async function loadOrdersArray() {
+  await ensureDataDir();
+  const orders = await readJsonSafe(ORDERS_FILE, []);
+  return Array.isArray(orders) ? orders : [];
+}
+
+function buildOrderDto(order) {
+  if (!order) return null;
+  const {
+    id,
+    email,
+    items,
+    totalAmount,
+    currency,
+    status,
+    paymentMethod,
+    createdAt,
+    updatedAt,
+  } = order;
+  return {
+    id,
+    email,
+    items,
+    totalAmount,
+    currency,
+    status,
+    paymentMethod,
+    createdAt,
+    updatedAt,
+  };
+}
+
+// JWT helper
+function generateJwtToken(payload) {
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+}
+
+// Bezpečný wrapper na audit log
+// TM_AUDIT_SAFELOG_REQ_IPUA_V1
+// safeAuditLog(req, event): enrich with ip/userAgent/method/path if missing
+async function safeAuditLog(req, event) {
+  try {
+    const h = req && req.headers ? req.headers : {};
+    const xf = h && (h["x-forwarded-for"] || h["X-Forwarded-For"]);
+    const ipFromXf = xf ? String(xf).split(",")[0].trim() : null;
+    const ip =
+      (event && event.ip != null ? event.ip : null) ||
+      ipFromXf ||
+      (req && (req.ip || (req.connection && req.connection.remoteAddress))) ||
+      null;
+
+    const userAgent =
+      (event && event.userAgent != null ? event.userAgent : null) ||
+      (h && (h["user-agent"] || h["User-Agent"])) ||
+      null;
+
+    const method =
+      (event && event.method != null ? event.method : null) ||
+      (req && req.method) ||
+      null;
+
+    const path =
+      (event && event.path != null ? event.path : null) ||
+      (req && (req.originalUrl || req.url)) ||
+      null;
+
+    // TM_AUDIT_META_METHOD_PATH_V1
+    const meta0 =
+      event && event.meta && typeof event.meta === "object" ? event.meta : {};
+    const meta = {
+      ...meta0,
+      method: meta0.method ?? method,
+      path: meta0.path ?? path,
+    };
+    // /TM_AUDIT_META_METHOD_PATH_V1
+
+    await appendAuditEvent({
+      timestamp: nowIso(),
+      ...event,
+      ip,
+      userAgent,
+      method,
+      path,
+      meta,
+    });
+  } catch (err) {
+    if (LOG_LEVEL === "debug") console.error("❌ AUDIT LOG error:", err);
+  }
+}
+// /TM_AUDIT_SAFELOG_REQ_IPUA_V1
+
+// VALIDACE (email / heslo) – sjednocené přes passwordUtils
+function validateEmail(email) {
+  if (!email) return false;
+  const re = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  return re.test(email);
+}
+
+function buildUserDto(user) {
+  if (!user) return null;
+  return {
+    email: user.email,
+    accountType: user.accountType,
+    createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt,
+    isTwoFAEnabled: !!user.isTwoFAEnabled,
+    twoFAMethod: user.twoFAMethod || null,
+    failedLoginAttempts: user.failedLoginAttempts || 0,
+    lockedUntil: user.lockedUntil || null,
+    isVerified: !!user.isVerified,
+  };
+}
+
+// DEV SEED – TEST UŽIVATELÉ (FREE/PLUS/BIZ/ADMIN)
+async function seedTestUsersIfEnabled() {
+  if (!ENABLE_TEST_USERS) return;
+  if (IS_PROD) {
+    console.warn("⚠️ ENABLE_TEST_USERS=true je ignorováno v produkci.");
+    return;
+  }
+
+  console.log("🧪 ENABLE_TEST_USERS=true – kontroluji testovací účty…");
+
+  const defaultPassword = "DevTest123!";
+  const emailsByType = {
+    FREE: "free@test.trezzo",
+    PLUS: "plus@test.trezzo",
+    BIZ: "biz@test.trezzo",
+    ADMIN: "admin@test.trezzo",
+  };
+
+  const users = await loadUsersArray();
+  let changed = false;
+
+  const now = nowIso();
+  const passwordHash = await hashPassword(defaultPassword);
+
+  for (const accountType of ACCOUNT_TYPES) {
+    const email = emailsByType[accountType];
+    if (!email) continue;
+
+    const exists = users.some(
+      (u) => normalizeEmail(u.email) === normalizeEmail(email),
+    );
+    if (exists) continue;
+
+    users.push({
+      email: normalizeEmail(email),
+      password: passwordHash,
+      accountType,
+      createdAt: now,
+      lastLoginAt: null,
+      loginCount: 0,
+      isTwoFAEnabled: false,
+      twoFAMethod: null,
+      isVerified: true,
+      isBanned: false,
+      status: "active",
+      failedLoginAttempts: 0,
+      lastFailedLoginAt: null,
+      lockedUntil: null,
+      passwordResetToken: null,
+      passwordResetExpiresAt: null,
+      emailVerifyToken: null,
+      emailVerifyExpiresAt: null,
+      lastLoginIp: null,
+      lastLoginUserAgent: null,
+    });
+    changed = true;
+    console.log(`   ➕ Test user vytvořen: ${email} [${accountType}]`);
+  }
+
+  if (changed) {
+    await writeJsonSafe(USERS_FILE, users);
+    console.log("✅ Testovací účty připraveny.");
+    console.log(
+      "   Přihlášení (DEV): email = free|plus|biz|admin@test.trezzo, heslo =",
+      defaultPassword,
+    );
+  } else {
+    console.log("ℹ️ Testovací účty už existují, není co seedovat.");
+  }
+}
+
+// VYTVOR̆ENÍ EXPRESS APLIKACE
+const app = express();
+
+/* TM_STRIPE_PUBLIC_META_HEALTH_V3 (public, no auth) */
+function __tmStripeDiagPayload() {
+  const env = (k) => !!process.env[k];
+  return {
+    service: "stripe",
+    enabled: Boolean(
+      process.env.STRIPE_SECRET_KEY || process.env.STRIPE_API_KEY,
+    ),
+    env: {
+      STRIPE_SECRET_KEY: env("STRIPE_SECRET_KEY"),
+      STRIPE_API_KEY: env("STRIPE_API_KEY"),
+      STRIPE_WEBHOOK_SECRET: env("STRIPE_WEBHOOK_SECRET"),
+      STRIPE_SIGNING_SECRET: env("STRIPE_SIGNING_SECRET"),
+      STRIPE_PRICE_ID: env("STRIPE_PRICE_ID"),
+    },
+    mode: process.env.NODE_ENV || "development",
+    now: new Date().toISOString(),
+  };
+}
+
+function __tmStripeDiagOk(_req, res) {
+  const data = __tmStripeDiagPayload();
+  return res
+    .status(200)
+    .json({ ok: true, success: true, data, meta: { service: "stripe" } });
+}
+
+// exact FE paths
+app.get("/api/payments/stripe/meta", __tmStripeDiagOk);
+app.get("/api/payments/stripe/health", __tmStripeDiagOk);
+app.get("/api/payments/stripe/_meta", __tmStripeDiagOk);
+app.get("/api/payments/stripe/_health", __tmStripeDiagOk);
+app.get("/api/stripe/_meta", __tmStripeDiagOk);
+app.get("/api/stripe/_health", __tmStripeDiagOk);
+app.get("/api/digital/stripe/_meta", __tmStripeDiagOk);
+app.get("/api/digital/stripe/_health", __tmStripeDiagOk);
+/* /TM_STRIPE_PUBLIC_META_HEALTH_V3 */
+app.use("/api", stripeCompatRoutes);
+
+/* TM_STRIPE_COMPAT_PUBLIC_BYPASS_V2 */
+app.use((req, _res, next) => {
+  const p = req.path || "";
+  if (
+    p === "/api/payments/stripe/meta" ||
+    p === "/api/payments/stripe/health" ||
+    p === "/api/payments/stripe/_meta" ||
+    p === "/api/payments/stripe/_health" ||
+    p === "/api/stripe/_meta" ||
+    p === "/api/stripe/_health" ||
+    p === "/api/digital/stripe/_meta" ||
+    p === "/api/digital/stripe/_health"
+  )
+    return next();
+  return next();
+});
+// Static uploads (avatars/covers/logos etc.)
+/* TM_UPLOADS_STATIC_ROOT_V2 */
+const __tmUploadsDir = getUploadsDir();
+const __tmPublicUploadsDir = resolveFromRoot("public/uploads");
+
+// TM_STATIC_CACHE_TURBO_V1
+const __tmStaticUploadsCacheOptions = {
+  etag: true,
+  lastModified: true,
+  maxAge: IS_PROD ? "30d" : "1h",
+  immutable: IS_PROD,
+  setHeaders(res, filePath) {
+    try {
+      const p = String(filePath || "").toLowerCase();
+      if (/\.(html?|json)$/i.test(p)) {
+        res.setHeader("Cache-Control", "no-cache");
+        return;
+      }
+      if (/\.(png|jpe?g|webp|gif|svg|ico|avif|mp4|webm|mp3|wav|pdf|woff2?)$/i.test(p)) {
+        res.setHeader(
+          "Cache-Control",
+          IS_PROD ? "public, max-age=2592000, immutable" : "public, max-age=3600",
+        );
+      }
+    } catch (_) {}
+  },
+};
+
+app.use(
+  "/uploads",
+  express.static(__tmPublicUploadsDir, __tmStaticUploadsCacheOptions),
+  express.static(__tmUploadsDir, __tmStaticUploadsCacheOptions),
+);
+
+// Canvas uploads (local) – serve files saved into ./uploads/canvas
+app.use(
+  "/uploads/canvas",
+  express.static(path.join(__tmUploadsDir, "canvas"), __tmStaticUploadsCacheOptions),
+);
+
+// Digital uploads (local) – serve files saved into ./uploads/digital
+app.use(
+  "/uploads/digital",
+  express.static(path.join(__tmUploadsDir, "digital"), __tmStaticUploadsCacheOptions),
+);
+// AUTH_REGISTER_RECONCILE_ROUTE_FIRST: bypass auth for reconcile (Stripe-verified in controller)
+app.post("/api/v1/digital-orders/:id/reconcile", reconcileDigitalOrderPayment);
+
+// AUTH_ALLOW_RECONCILE_GLOBAL: let reconcile through before global auth middleware
+app.use((req, res, next) => {
+  try {
+    const m = String(req.method || "").toUpperCase();
+    const u = String(req.originalUrl || req.url || "");
+    if (
+      m === "POST" &&
+      /\/api\/v1\/digital-orders\/[^\/]+\/reconcile(\?|$)/.test(u)
+    )
+      return next();
+  } catch (_) {}
+  return next();
+});
+
+// request id (SSoT)
+app.use(requestIdMiddleware);
+
+// TM_ENFORCEMENT_BLOCKER_V1
+// In-memory enforcement blocker for hostile access attempts.
+// Mounted after requestIdMiddleware so requestId is available.
+(() => {
+  const __tm_now = () => Date.now();
+  const __tm_ms = (n) => Number(n || 0);
+
+  const WINDOW_MS = __tm_ms(process.env.ENFORCEMENT_WINDOW_MS || 120000); // 2 min
+  const BLOCK_MS = __tm_ms(process.env.ENFORCEMENT_BLOCK_MS || 600000); // 10 min
+  const THRESH_API = __tm_ms(process.env.ENFORCEMENT_THRESH_API || 35); // all /api
+  const THRESH_AUTH = __tm_ms(process.env.ENFORCEMENT_THRESH_AUTH || 12); // /api/auth
+
+  const THRESH_IP_API = __tm_ms(process.env.ENFORCEMENT_THRESH_IP_API || 20); // per-IP (anti UA-rotation)
+  const THRESH_IP_AUTH = __tm_ms(process.env.ENFORCEMENT_THRESH_IP_AUTH || 8); // per-IP for auth
+  const SKIP_LOCALHOST = String(
+    process.env.ENFORCEMENT_SKIP_LOCALHOST || "",
+  ).toLowerCase(); // default: dev=true, prod=false
+  // TM_ENFORCEMENT_BLOCKER_V2
+  const CLEANUP_EVERY_MS = __tm_ms(
+    process.env.ENFORCEMENT_CLEANUP_EVERY_MS || 60000,
+  );
+
+  const _state = new Map(); // uaKey -> { firstAt, lastAt, count, blockedUntil, lastLogAt, lastStatusCode, lastPath }
+  const _stateIp = new Map(); // ipKey -> { firstAt, lastAt, count, blockedUntil, lastLogAt, lastStatusCode, lastPath }
+  let _lastCleanup = 0;
+
+  function __tm_getIp(req) {
+    try {
+      const xfwd =
+        req && req.headers
+          ? req.headers["x-forwarded-for"] || req.headers["X-Forwarded-For"]
+          : null;
+      if (typeof xfwd === "string" && xfwd.trim())
+        return xfwd.split(",")[0].trim();
+    } catch (_e) {}
+    try {
+      if (req && req.ip) return String(req.ip);
+    } catch (_e2) {}
+    try {
+      if (req && req.socket && req.socket.remoteAddress)
+        return String(req.socket.remoteAddress);
+    } catch (_e3) {}
+    return "unknown";
+  }
+
+  function __tm_getUa(req) {
+    try {
+      const ua =
+        req && req.headers
+          ? req.headers["user-agent"] || req.headers["User-Agent"]
+          : null;
+      return ua && String(ua) ? String(ua) : "-";
+    } catch (_e) {
+      return "-";
+    }
+  }
+
+  function __tm_keyUa(req) {
+    const ip = __tm_getIp(req);
+    const ua = __tm_getUa(req);
+    const uaShort = ua.length > 180 ? ua.slice(0, 180) : ua;
+    return ip + "|" + uaShort;
+  }
+
+  function __tm_keyIp(req) {
+    return __tm_getIp(req);
+  }
+
+  function __tm_shouldSkip(req) {
+    try {
+      const m = String(req.method || "").toUpperCase();
+      const u = String(req.originalUrl || req.url || "");
+      if (m === "OPTIONS") return true;
+
+      try {
+        const isProd =
+          String(process.env.NODE_ENV || "").toLowerCase() === "production";
+        const ip0 = __tm_getIp(req);
+        const isLocal = ip0 === "127.0.0.1" || ip0 === "::1";
+        const skipLocal = SKIP_LOCALHOST ? SKIP_LOCALHOST !== "false" : !isProd;
+
+        const cookieName = String(
+          (typeof ENV !== "undefined" && ENV && ENV.JWT_COOKIE_NAME) ||
+            process.env.JWT_COOKIE_NAME ||
+            "trezzo_jwt",
+        );
+
+        const cookieHdr =
+          (req &&
+            req.headers &&
+            (req.headers["cookie"] || req.headers["Cookie"])) ||
+          "";
+
+        const authHdr =
+          (req &&
+            req.headers &&
+            (req.headers["authorization"] || req.headers["Authorization"])) ||
+          "";
+
+        const hasCookieAuth =
+          typeof cookieHdr === "string" && cookieHdr.includes(cookieName + "=");
+
+        const hasBearerAuth =
+          typeof authHdr === "string" &&
+          authHdr.trim().toLowerCase().startsWith("bearer ");
+
+        const hasLocalAuthSignal = hasCookieAuth || hasBearerAuth;
+
+        if (isLocal && (skipLocal || hasLocalAuthSignal)) return true;
+      } catch (_e0) {}
+
+      if (u.startsWith("/uploads/")) return true;
+
+      if (
+        u === "/api/_info/public-config" ||
+        u.startsWith("/api/_info/public-config")
+      )
+        return true;
+
+      if (
+        u === "/api/v1/webhooks/stripe" ||
+        u.startsWith("/api/v1/webhooks/stripe")
+      )
+        return true;
+
+      if (u === "/api/webhooks/stripe" || u.startsWith("/api/webhooks/stripe"))
+        return true;
+
+      if (u.startsWith("/api/admin/audit")) return true;
+      if (u.startsWith("/api/v1/admin/audit")) return true;
+
+      if (u.startsWith("/api/admin/enforcement")) return true;
+      if (u.startsWith("/api/v1/admin/enforcement")) return true;
+
+      if (
+        u === "/api/v1/security/enforcement/me" ||
+        u.startsWith("/api/v1/security/enforcement/")
+      )
+        return true;
+
+      return false;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  async function __tm_audit(req, level, message, context) {
+    try {
+      const p = String((req && (req.originalUrl || req.url)) || "");
+      if (p.includes("/admin/audit")) return;
+      const method = String((req && req.method) || "").toUpperCase();
+
+      let requestId;
+      try {
+        requestId =
+          (req && req.requestId) ||
+          (req &&
+            req.headers &&
+            (req.headers["x-request-id"] || req.headers["X-Request-Id"])) ||
+          undefined;
+      } catch (_e) {
+        requestId = undefined;
+      }
+
+      const u = req && req.user ? req.user : null;
+      const userEmail = u && u.email ? String(u.email) : undefined;
+      const userId = u && (u.id || u._id) ? String(u.id || u._id) : undefined;
+      const accountType =
+        u && (u.accountType || u.role || u.plan)
+          ? String(u.accountType || u.role || u.plan)
+          : undefined;
+
+      await AdminAuditLog.create({
+        level: level || "SECURITY",
+        actionType: "SECURITY_ALERT",
+        userId: userId || undefined,
+        userEmail: userEmail || undefined,
+        accountType: accountType || undefined,
+        ip: __tm_getIp(req),
+        userAgent: __tm_getUa(req),
+        method: method || undefined,
+        path: p || undefined,
+        statusCode:
+          context && context.statusCode != null
+            ? Number(context.statusCode)
+            : undefined,
+        source: "enforcement",
+        message: String(message || "enforcement"),
+        context: {
+          ...(context || {}),
+          requestId: requestId || undefined,
+        },
+        requestId: requestId || undefined,
+      });
+    } catch (_e) {
+      try {
+        if (String(process.env.ENFORCEMENT_AUDIT_DEBUG || "") === "true") {
+          console.warn(
+            "[enforcement][audit] failed",
+            _e && (_e.stack || _e.message || _e),
+          );
+        }
+      } catch (__e2) {}
+    }
+  }
+
+  function __tm_cleanup(now) {
+    if (now - _lastCleanup < CLEANUP_EVERY_MS) return;
+    _lastCleanup = now;
+    try {
+      for (const [k, v] of _state.entries()) {
+        const bu = v && v.blockedUntil ? Number(v.blockedUntil) : 0;
+        const la = v && v.lastAt ? Number(v.lastAt) : 0;
+        if (bu <= now && now - la > WINDOW_MS * 3) _state.delete(k);
+      }
+      for (const [k2, v2] of _stateIp.entries()) {
+        const bu2 = v2 && v2.blockedUntil ? Number(v2.blockedUntil) : 0;
+        const la2 = v2 && v2.lastAt ? Number(v2.lastAt) : 0;
+        if (bu2 <= now && now - la2 > WINDOW_MS * 3) _stateIp.delete(k2);
+      }
+    } catch (_e) {}
+  }
+
+  // TM_ENFORCEMENT_STATUS_ENDPOINT_V1
+  // Runtime enforcement status for FE (real values from current process).
+  // NOTE: Must be reachable even when blocked (see __tm_shouldSkip + TM_ENFORCEMENT_STATUS_SKIP_V1).
+  app.get("/api/v1/security/enforcement/me", (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Pragma", "no-cache");
+
+      const now = __tm_now();
+      const keyUa = __tm_keyUa(req);
+      const keyIp = __tm_keyIp(req);
+      const stUa = _state.get(keyUa) || null;
+      const stIp = _stateIp.get(keyIp) || null;
+      const st =
+        stUa && stUa.blockedUntil && Number(stUa.blockedUntil) > now
+          ? stUa
+          : stIp;
+      const st2 = stUa || stIp;
+
+      const firstAt = st2 && st2.firstAt ? Number(st2.firstAt) : 0;
+      const lastAtMs = st2 && st2.lastAt ? Number(st2.lastAt) : 0;
+
+      const blockedUntilMs =
+        st && st.blockedUntil ? Number(st.blockedUntil) : 0;
+      const isBlocked = Boolean(blockedUntilMs && blockedUntilMs > now);
+      const retryAfterSec = isBlocked
+        ? Math.max(0, Math.ceil((blockedUntilMs - now) / 1000))
+        : 0;
+
+      const p = String(req.originalUrl || req.url || "");
+      const isAuthPath =
+        p.startsWith("/api/auth/") ||
+        p.startsWith("/api/v1/auth/") ||
+        p === "/api/auth" ||
+        p === "/api/v1/auth";
+
+      const thresholdApi = Number(THRESH_API);
+      const thresholdAuth = Number(THRESH_AUTH);
+      const thresholdForPath = isAuthPath ? thresholdAuth : thresholdApi;
+
+      const windowMs = Number(WINDOW_MS);
+      const windowEndsAtMs = firstAt ? firstAt + windowMs : 0;
+      const remainingWindowSec =
+        windowEndsAtMs && windowEndsAtMs > now
+          ? Math.max(0, Math.ceil((windowEndsAtMs - now) / 1000))
+          : 0;
+
+      const isProd =
+        String(process.env.NODE_ENV || "").toLowerCase() === "production";
+      const ip = __tm_getIp(req);
+      const ua = __tm_getUa(req);
+
+      const ipOut = isProd ? undefined : ip;
+      const userAgentOut = isProd ? undefined : ua;
+      const keyOut = isProd ? undefined : keyUa;
+
+      return res.status(200).json({
+        ok: true,
+        data: {
+          enabled: true,
+          now: new Date(now).toISOString(),
+
+          key: keyOut,
+
+          keyIp: isProd ? undefined : keyIp,
+          ip: ipOut,
+          userAgent: userAgentOut,
+
+          windowMs,
+          blockMs: Number(BLOCK_MS),
+          thresholdApi,
+          thresholdAuth,
+          thresholdForPath,
+
+          count: st2 && st2.count != null ? Number(st2.count) : 0,
+          countIp: stIp && stIp.count != null ? Number(stIp.count) : 0,
+          countUa: stUa && stUa.count != null ? Number(stUa.count) : 0,
+          firstAt: firstAt ? new Date(firstAt).toISOString() : null,
+          lastAt: lastAtMs ? new Date(lastAtMs).toISOString() : null,
+          lastStatusCode:
+            st2 && st2.lastStatusCode != null
+              ? Number(st2.lastStatusCode)
+              : null,
+          lastPath: st2 && st2.lastPath ? String(st2.lastPath) : null,
+
+          remainingWindowSec,
+          isBlocked,
+          blockedUntil: isBlocked
+            ? new Date(blockedUntilMs).toISOString()
+            : null,
+          retryAfterSec,
+        },
+      });
+    } catch (_e) {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("Pragma", "no-cache");
+      } catch (__e) {}
+      return res.status(200).json({
+        ok: true,
+        data: { enabled: true, error: "status_unavailable" },
+      });
+    }
+  });
+  // TM_ENFORCEMENT_ADMIN_ENDPOINTS_V1
+  // Admin-only endpoints to manually block/unblock IP (and stubs for account actions).
+  // NOTE: This is in-memory (process-local). For persistent enforcement, implement DB-backed rules later.
+  function __tm_isAdmin(req) {
+    try {
+      const u = req && req.user ? req.user : null;
+      const role = String(
+        (u && (u.accountType || u.role || u.plan)) || "",
+      ).toUpperCase();
+      return role === "ADMIN";
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function __tm_requireAdmin(req, res) {
+    try {
+      if (!__tm_isAdmin(req)) {
+        return res.status(403).json({
+          ok: false,
+          error: { code: "FORBIDDEN", message: "Admin only." },
+        });
+      }
+    } catch (_e) {
+      return res.status(403).json({
+        ok: false,
+        error: { code: "FORBIDDEN", message: "Admin only." },
+      });
+    }
+    return true;
+  }
+
+  // GET /api/admin/enforcement/me  (admin status for current request ip/ua)
+  app.get(
+    "/api/admin/enforcement/me",
+    authenticateToken,
+    attachUser,
+    (req, res) => {
+      try {
+        if (!__tm_requireAdmin(req, res)) return;
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("Pragma", "no-cache");
+
+        const now = __tm_now();
+        const keyUa = __tm_keyUa(req);
+        const keyIp = __tm_keyIp(req);
+        const stUa = _state.get(keyUa) || null;
+        const stIp = _stateIp.get(keyIp) || null;
+        const st =
+          stUa && stUa.blockedUntil && Number(stUa.blockedUntil) > now
+            ? stUa
+            : stIp;
+        const st2 = stUa || stIp;
+
+        const firstAt = st2 && st2.firstAt ? Number(st2.firstAt) : 0;
+        const lastAtMs = st2 && st2.lastAt ? Number(st2.lastAt) : 0;
+
+        const blockedUntilMs =
+          st && st.blockedUntil ? Number(st.blockedUntil) : 0;
+        const isBlocked = Boolean(blockedUntilMs && blockedUntilMs > now);
+        const retryAfterSec = isBlocked
+          ? Math.max(0, Math.ceil((blockedUntilMs - now) / 1000))
+          : 0;
+
+        return res.status(200).json({
+          ok: true,
+          data: {
+            enabled: true,
+            now: new Date(now).toISOString(),
+            windowMs: Number(WINDOW_MS),
+            blockMs: Number(BLOCK_MS),
+            thresholdApi: Number(THRESH_API),
+            thresholdAuth: Number(THRESH_AUTH),
+            thresholdIpApi: Number(THRESH_IP_API),
+            thresholdIpAuth: Number(THRESH_IP_AUTH),
+            keyUa,
+            keyIp,
+            ip: __tm_getIp(req),
+            userAgent: __tm_getUa(req),
+            count: st2 && st2.count != null ? Number(st2.count) : 0,
+            countIp: stIp && stIp.count != null ? Number(stIp.count) : 0,
+            countUa: stUa && stUa.count != null ? Number(stUa.count) : 0,
+            firstAt: firstAt ? new Date(firstAt).toISOString() : null,
+            lastAt: lastAtMs ? new Date(lastAtMs).toISOString() : null,
+            lastStatusCode:
+              st2 && st2.lastStatusCode != null
+                ? Number(st2.lastStatusCode)
+                : null,
+            lastPath: st2 && st2.lastPath ? String(st2.lastPath) : null,
+            isBlocked,
+            blockedUntil: isBlocked
+              ? new Date(blockedUntilMs).toISOString()
+              : null,
+            retryAfterSec,
+          },
+        });
+      } catch (_e) {
+        return res.status(200).json({
+          ok: true,
+          data: { enabled: true, error: "admin_status_unavailable" },
+        });
+      }
+    },
+  );
+
+  // POST /api/admin/enforcement/block-ip { ip, minutes, reason }
+  app.post(
+      "/api/admin/enforcement/block-ip",
+      express.json({ limit: "16kb" }),
+    authenticateToken,
+    attachUser,
+    (req, res) => {
+      try {
+        if (!__tm_requireAdmin(req, res)) return;
+        const ip = String((req.body && req.body.ip) || "").trim();
+        if (!ip)
+          return res.status(400).json({
+            ok: false,
+            error: { code: "BAD_REQUEST", message: "Missing ip" },
+          });
+        const minutes = Number((req.body && req.body.minutes) || 0);
+        const ms =
+          minutes && minutes > 0
+            ? Math.min(7 * 24 * 60 * 60 * 1000, Math.floor(minutes * 60 * 1000))
+            : Number(BLOCK_MS);
+        const now = __tm_now();
+        let v = _stateIp.get(ip);
+        if (!v)
+          v = {
+            firstAt: now,
+            lastAt: now,
+            count: 0,
+            blockedUntil: 0,
+            lastLogAt: 0,
+            lastStatusCode: null,
+            lastPath: null,
+          };
+        v.blockedUntil = now + ms;
+        v.lastAt = now;
+        v.lastStatusCode = 429;
+        v.lastPath = "manual:block-ip";
+        _stateIp.set(ip, v);
+
+        __tm_audit(req, "SECURITY", "enforcement:manual:block-ip", {
+          ip,
+          minutes: ms / 60000,
+          blockMs: ms,
+          blockedUntil: new Date(Number(v.blockedUntil)).toISOString(),
+          reason:
+            req.body && req.body.reason ? String(req.body.reason) : undefined,
+          statusCode: 200,
+        });
+
+        return res.status(200).json({
+          ok: true,
+          data: {
+            ip,
+            blockedUntil: new Date(Number(v.blockedUntil)).toISOString(),
+            blockMs: ms,
+          },
+        });
+      } catch (_e) {
+        return res.status(500).json({
+          ok: false,
+          error: { code: "SERVER_ERROR", message: "Failed" },
+        });
+      }
+    },
+  );
+
+  // POST /api/admin/enforcement/unblock-ip { ip, reason }
+  app.post(
+      "/api/admin/enforcement/unblock-ip",
+      express.json({ limit: "16kb" }),
+    authenticateToken,
+    attachUser,
+    (req, res) => {
+      try {
+        if (!__tm_requireAdmin(req, res)) return;
+        const ip = String((req.body && req.body.ip) || "").trim();
+        if (!ip)
+          return res.status(400).json({
+            ok: false,
+            error: { code: "BAD_REQUEST", message: "Missing ip" },
+          });
+        const v = _stateIp.get(ip);
+        if (v) {
+          v.blockedUntil = 0;
+          v.lastAt = __tm_now();
+          v.lastPath = "manual:unblock-ip";
+          _stateIp.set(ip, v);
+        }
+
+        __tm_audit(req, "SECURITY", "enforcement:manual:unblock-ip", {
+          ip,
+          reason:
+            req.body && req.body.reason ? String(req.body.reason) : undefined,
+          statusCode: 200,
+        });
+
+        return res
+          .status(200)
+          .json({ ok: true, data: { ip, unblocked: true } });
+      } catch (_e) {
+        return res.status(500).json({
+          ok: false,
+          error: { code: "SERVER_ERROR", message: "Failed" },
+        });
+      }
+    },
+  );
+
+  // /TM_ENFORCEMENT_ADMIN_ENDPOINTS_V1
+
+  // /TM_ENFORCEMENT_STATUS_ENDPOINT_V1
+
+  app.use((req, res, next) => {
+    try {
+      if (__tm_shouldSkip(req)) return next();
+
+      const url = String(req.originalUrl || req.url || "");
+      if (!url.startsWith("/api")) return next();
+
+      const now = __tm_now();
+      __tm_cleanup(now);
+
+      const keyUa = __tm_keyUa(req);
+      const keyIp = __tm_keyIp(req);
+      const stUa = _state.get(keyUa) || null;
+      const stIp = _stateIp.get(keyIp) || null;
+
+      const buUa = stUa && stUa.blockedUntil ? Number(stUa.blockedUntil) : 0;
+      const buIp = stIp && stIp.blockedUntil ? Number(stIp.blockedUntil) : 0;
+      const bu = Math.max(buUa, buIp);
+
+      if (bu && bu > now) {
+        res.setHeader("X-Blocked-By", "enforcementBlocker");
+        res.setHeader(
+          "Retry-After",
+          String(Math.max(1, Math.ceil((bu - now) / 1000))),
+        );
+        const stEff = buUa >= buIp ? stUa : stIp;
+        if (
+          stEff &&
+          (!stEff.lastLogAt || now - Number(stEff.lastLogAt) > 15000)
+        ) {
+          stEff.lastLogAt = now;
+          if (buUa >= buIp) _state.set(keyUa, stEff);
+          else _stateIp.set(keyIp, stEff);
+          __tm_audit(req, "SECURITY", "enforcement:hit", {
+            key: buUa >= buIp ? keyUa : keyIp,
+            keyUa,
+            keyIp,
+            blockedUntil: new Date(Number(bu)).toISOString(),
+            statusCode: 429,
+          });
+        }
+        return res.status(429).json({
+          ok: false,
+          error: {
+            code: "ENFORCEMENT_BLOCKED",
+            message: "Přístup dočasně zablokován (bezpečnostní ochrana).",
+          },
+        });
+      }
+      res.on("finish", () => {
+        try {
+          const code = Number(res.statusCode || 0);
+          if (
+            !(
+              code === 401 ||
+              code === 403 ||
+              code === 428 ||
+              code === 423 ||
+              code === 429 ||
+              code >= 500
+            )
+          )
+            return;
+
+          const now2 = __tm_now();
+          const keyUa2 = keyUa;
+          const keyIp2 = keyIp;
+          const url2 = url;
+
+          const isAuth =
+            url2.startsWith("/api/auth/") || url2.startsWith("/api/v1/auth/");
+          const thrUa = isAuth ? THRESH_AUTH : THRESH_API;
+          const thrIp = isAuth ? THRESH_IP_AUTH : THRESH_IP_API;
+
+          function __tm_bump(mapRef, k, thr) {
+            let v = mapRef.get(k);
+            if (!v)
+              v = {
+                firstAt: now2,
+                lastAt: now2,
+                count: 0,
+                blockedUntil: 0,
+                lastLogAt: 0,
+                lastStatusCode: null,
+                lastPath: null,
+              };
+
+            const firstAt = Number(v.firstAt || now2);
+            if (now2 - firstAt > WINDOW_MS) {
+              v.firstAt = now2;
+              v.count = 0;
+            }
+
+            v.count = Number(v.count || 0) + 1;
+            v.lastAt = now2;
+            v.lastStatusCode = code;
+            v.lastPath = url2;
+
+            if (!v.blockedUntil || Number(v.blockedUntil) <= now2) {
+              if (v.count >= thr) {
+                v.blockedUntil = now2 + BLOCK_MS;
+                mapRef.set(k, v);
+                __tm_audit(req, "SECURITY", "enforcement:block", {
+                  key: k,
+                  keyUa: keyUa2,
+                  keyIp: keyIp2,
+                  count: v.count,
+                  threshold: thr,
+                  windowMs: WINDOW_MS,
+                  blockMs: BLOCK_MS,
+                  blockedUntil: new Date(Number(v.blockedUntil)).toISOString(),
+                  statusCode: code,
+                  path: url2,
+                });
+                return;
+              }
+            }
+
+            mapRef.set(k, v);
+          }
+
+          __tm_bump(_state, keyUa2, thrUa);
+          __tm_bump(_stateIp, keyIp2, thrIp);
+          // TM_ENFORCEMENT_BLOCKER_V2_CLEANUP_LEFTOVER_V1
+        } catch (_e2) {}
+      });
+
+      return next();
+    } catch (_e_outer) {
+      return next();
+    }
+  });
+})();
+// /TM_ENFORCEMENT_BLOCKER_V1
+// --- SSoT mounts (limits/canvas/pricing) ---
+// TM_MOUNT_DIGITAL_V2
+app.use(`/digital`, authenticateToken, attachUser, digitalRoutes);
+app.use(`/public/digital`, publicDigitalRouter);
+
+app.use(`${API_PREFIX}/ssot`, ssotRoutes);
+
+app.use(`${API_PREFIX}/limits`, attachAdminSettingsSSoT, limitsRoutes);
+// FUNNELS gated: /api/public/funnels is mounted later (or disabled) based on DATABASE_URL readiness
+// app.use("/api/public/funnels", publicFunnelRouter);
+app.use(`${API_PREFIX}/canvas`, canvasRoutes);
+// DISABLED (duplicate mount shadowed /api/v1/canvas/* handled by v1Routes): app.use(`${API_PREFIX}/v1/canvas`, canvasV1Routes);
+app.use(`${API_PREFIX}/public/canvas`, publicCanvasRouter);
+// DISABLED (duplicate v1 mount; use /api/v1/public/*): app.use(`${API_PREFIX}/v1/public/canvas`, publicCanvasV1Router);
+// DISABLED (duplicate v1 mount; use /api/v1/* via v1Routes): app.use(`${API_PREFIX}/v1/admin/canvas`, adminCanvasTemplatesV1Router);
+// DISABLED (duplicate v1 mount; use /api/v1/public/*): app.use(`${API_PREFIX}/v1/public/canvas`, publicCanvasTemplatesV1Router);
+app.use(`${API_PREFIX}/public/pricing`, pricingRoutes);
+app.use(
+  `${API_PREFIX}/monetization`,
+  attachAdminSettingsSSoT,
+  monetizationRoutes,
+);
+
+// Body parsers (MUST be before any /api routes)
+
+// TM_PAYMENTS_V2_RAW_MW_V1
+// Stripe v2 webhook MUST have raw body available for signature verification.
+// Keep this BEFORE any JSON body parser.
+app.use(
+  "/api/payments/v2/webhook",
+  express.raw({ type: "application/json", limit: "2mb" }),
+  (req, _res, next) => {
+    try {
+      req.rawBody = req.body;
+    } catch (_e) {}
+    next();
+  },
+);
+
+// Stripe webhook (raw body + signature verify)
+app.post(
+  `${API_V1}/webhooks/stripe`,
+  express.raw({ type: "application/json" }),
+  stripeWebhook,
+);
+
+/**
+ * Stripe Webhook MUST use raw body (Buffer) for signature verification.
+ * Keep this BEFORE any JSON body parser / v1 router mounting.
+ */
+app.post(
+  "/api/v1/webhooks/stripe",
+  express.raw({ type: "application/json" }),
+  stripeWebhook,
+);
+
+// JSON parser - skip Stripe webhook + multipart upload endpoints
+app.use((req, res, next) => {
+  const u = req.originalUrl || req.url || "";
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+
+  if (
+    u === "/api/v1/webhooks/stripe" ||
+    u.startsWith("/api/v1/webhooks/stripe") ||
+    u === "/api/payments/v2/webhook" ||
+    u.startsWith("/api/payments/v2/webhook")
+  ) {
+    return next();
+  }
+
+  // multipart uploads must bypass express.json()
+  if (
+    ct.startsWith("multipart/form-data") ||
+    u === "/api/v1/creators/me/settings/profile/avatar" ||
+    u.startsWith("/api/v1/creators/me/settings/profile/avatar?") ||
+    u === "/api/v1/creators/me/settings/profile/cover" ||
+    u.startsWith("/api/v1/creators/me/settings/profile/cover?") ||
+    u === "/api/v1/creators/me/settings/profile/media/upload" ||
+    u.startsWith("/api/v1/creators/me/settings/profile/media/upload?")
+  ) {
+    return next();
+  }
+
+  return express.json({
+    limit: "4mb",
+    verify: (req, _res, buf) => {
+      try {
+        req.rawBody = buf;
+      } catch (_e) {}
+    },
+  })(req, res, next);
+});
+
+app.use(express.urlencoded({ extended: true }));
+app.use(cookieParser());
+// Důležité pro správné IP / HTTPS za reverse proxy
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+
+// Timing middleware – X-Response-Time-ms
+
+// ✅ Account API (SSoT)
+app.use("/api/account/plus", authenticateToken, attachUser, plusAccountRoutes);
+app.use("/api/account", authenticateToken, attachUser, accountRoutes);
+app.use("/api/work/personal-documents", authenticateToken, attachUser, workPersonalDocumentsRoutes);
+
+app.use("/api/work/jobs", workJobsRoutes);
+
+app.use("/api/v1/public", publicV1Routes);
+app.use("/api/v1/market", marketV1Routes);
+app.use(
+  API_V1,
+  authenticateToken,
+  attachUser,
+  blockBannedUser({ allowAdmin: false }),
+  v1Routes,
+);
+app.use("/api", storyRoutes);
+app.use("/api", followRoutes);
+app.use("/api", friendRoutes);
+// TM_GLOBAL_SEARCH_MOUNT_V1
+app.use(`${API_PREFIX}/search`, authenticateToken, attachUser, globalSearchRoutes);
+// /TM_GLOBAL_SEARCH_MOUNT_V1
+// Logger
+if (REQUEST_LOGS) app.use(requestLogger);
+
+app.use("/api", notificationRoutes);
+
+app.use("/api", apiRoutes);
+
+app.use((req, res, next) => {
+  const start = process.hrtime.bigint();
+
+  const originalWriteHead = res.writeHead;
+  res.writeHead = function (...args) {
+    const end = process.hrtime.bigint();
+    const diffMs = Number(end - start) / 1e6;
+    res.setHeader("X-Response-Time-ms", diffMs.toFixed(1));
+    return originalWriteHead.apply(this, args);
+  };
+
+  res.on("finish", () => {
+    const end = process.hrtime.bigint();
+    const diffMs = Number(end - start) / 1e6;
+    logDebug(
+      `${req.method} ${req.originalUrl} → ${res.statusCode} (${diffMs.toFixed(1)} ms)`,
+    );
+  });
+
+  next();
+});
+
+// Body parsers
+// Security hlavičky (helmet)
+app.use(
+  helmet({
+    crossOriginResourcePolicy: false,
+    hsts: IS_PROD,
+    noSniff: true,
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" },
+  }),
+);
+
+// Další security headery
+app.use((req, res, next) => {
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-Env", NODE_ENV);
+  res.setHeader("X-Instance", INSTANCE_NAME);
+  if (IS_PROD) res.setHeader("X-Content-Type-Options", "nosniff");
+  next();
+});
+
+// Sanitizace / ochrany
+app.use((req, _res, next) => {
+  try {
+    const currentQuery = req.query;
+    Object.defineProperty(req, "query", {
+      value: currentQuery,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  } catch (err) {
+    console.error("⚠️ Problem při odemykání req.query pro mongoSanitize:", err);
+  }
+  next();
+});
+
+app.use(
+  mongoSanitize({
+    replaceWith: "_",
+    onSanitize: ({ key, req }) => {
+      if (LOG_LEVEL === "debug") {
+        console.log(
+          `🧼 [mongoSanitize] Sanitized key "${key}" u URL: ${req.originalUrl}`,
+        );
+      }
+    },
+  }),
+);
+
+app.use(xssClean());
+app.use(hpp());
+app.use(compression());
+
+// CORS
+function buildCorsOrigin(originEnv) {
+  if (!originEnv) return [];
+  if (originEnv.includes(",")) {
+    return originEnv
+      .split(",")
+      .map((o) => o.trim())
+      .filter(Boolean);
+  }
+  return originEnv;
+}
+
+const corsConfig = {
+  origin: buildCorsOrigin(CORS_ORIGIN),
+  credentials: true,
+  optionsSuccessStatus: 204,
+};
+app.use(cors(corsConfig));
+
+// Request-ID + verze appky
+app.use((req, res, next) => {
+  const requestId = crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+  req.requestId = requestId;
+  res.setHeader("X-Request-Id", requestId);
+  res.setHeader("X-App-Version", APP_VERSION);
+  next();
+});
+
+// Veřejný affiliate tracking (bez auth)
+
+// CSRF – INFO endpoint pro FE
+app.get(`${API_PREFIX}/auth/csrf-info`, (req, res) => {
+  return res.json({
+    enabled: CSRF_ENABLED,
+    env: NODE_ENV,
+    cookieName: CSRF_COOKIE_NAME,
+    headerName: CSRF_HEADER_NAME,
+    hint: "V DEV režimu je CSRF vždy vypnuté. V PROD po prvním requestu z FE vznikne cookie s CSRF tokenem, který máš posílat v X-CSRF-Token.",
+  });
+});
+
+// CSRF – SELECTIVE APLIKACE
+function shouldSkipCsrf(req) {
+  const url = req.originalUrl || "";
+  const method = req.method.toUpperCase();
+
+  if (!CSRF_ENABLED) return true;
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS")
+    return true;
+  if (url.startsWith(`${API_PREFIX}/payments/webhook`)) return true;
+
+  // TM_BRAND_TRAFFIC_CSRF_SKIP_V1
+
+  // TM_BRAND_CTA_CSRF_SKIP_V1
+  if (url === `${API_PREFIX}/brand/cta-click`) return true;
+
+  // Public landing page visit counter must work for anonymous visitors.
+  if (url === `${API_PREFIX}/brand/brand/visit`) return true;
+  if (url === `${API_PREFIX}/brand/brand/event`) return true;
+
+  return false;
+}
+
+app.use((req, res, next) => {
+  if (shouldSkipCsrf(req)) return next();
+  return csrfProtection(req, res, next);
+});
+
+// Rate limit – API
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: RATE_LIMIT_API,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// TM_PLATFORM_MAINTENANCE_MW_V2
+// Global maintenance gate (SSoT from PlatformConfig key=platform status=published)
+// Must run BEFORE auth-required routes to avoid 401 during maintenance.
+// - allows /api/admin/* so admin can disable maintenance
+// - allows health/version/public-config + webhooks
+// - fail-open if Mongo/model unavailable
+const __tmMaintV2 = {
+  lastAt: 0,
+  ttlMs: 5000,
+  enabled: false,
+  message: "",
+};
+
+async function __tmLoadMaintenanceV2() {
+  const now = Date.now();
+  if (now - (__tmMaintV2.lastAt || 0) < (__tmMaintV2.ttlMs || 5000))
+    return __tmMaintV2;
+  __tmMaintV2.lastAt = now;
+
+  try {
+    const mod = await import("./models/admin/PlatformConfig.js");
+    const PlatformConfig = mod.default || null;
+    if (!PlatformConfig) return __tmMaintV2;
+
+    const doc = await PlatformConfig.findOne({
+      key: "platform",
+      status: "published",
+    })
+      .select("data updatedAt")
+      .lean();
+
+    const m =
+      doc && doc.data && doc.data.maintenance ? doc.data.maintenance : {};
+    __tmMaintV2.enabled = !!(m && m.enabled);
+    __tmMaintV2.message =
+      m && m.message != null ? String(m.message).slice(0, 500) : "";
+    return __tmMaintV2;
+  } catch (_e) {
+    return __tmMaintV2; // fail-open
+  }
+}
+
+function __tmAllowDuringMaintenanceV2(req) {
+  const u =
+    req && (req.originalUrl || req.url)
+      ? String(req.originalUrl || req.url)
+      : "";
+  if (!u) return false;
+
+  // Always allow admin endpoints (so maintenance can be turned off)
+  if (u.startsWith("/api/admin")) return true;
+
+  // Health + version + public config
+  if (u.startsWith("/health") || u.startsWith("/api/health")) return true;
+  if (u.startsWith("/api/version")) return true;
+  if (u.startsWith("/api/_info/public-config")) return true;
+
+  // Stripe webhooks must still reach backend
+  if (u.startsWith("/api/payments/webhook")) return true;
+  if (u.startsWith("/api/payments/v2")) return true;
+
+  return false;
+}
+
+app.use(async (req, res, next) => {
+  try {
+    if (__tmAllowDuringMaintenanceV2(req)) return next();
+
+    const st = await __tmLoadMaintenanceV2();
+    if (!st || !st.enabled) return next();
+
+    res.setHeader("Retry-After", "120");
+    return res.status(503).json({
+      success: false,
+      status: "maintenance",
+      message: st.message || "Probíhá údržba. Zkus to prosím později.",
+    });
+  } catch (_e) {
+    return next(); // fail-open
+  }
+});
+// /TM_PLATFORM_MAINTENANCE_MW_V2
+
+// TM_PLATFORM_FEATURE_FLAGS_GATE_V1
+// Feature flags gate (SSoT from PlatformConfig key=feature_flags status=published)
+// Must run BEFORE apiLimiter/auth to avoid rate-limit noise and allow clean 404/503.
+// - always allows /api/admin/*
+// - fail-open if Mongo/model unavailable
+const __tmFlagsV1 = {
+  lastAt: 0,
+  ttlMs: 5000,
+  flags: null,
+};
+
+async function __tmLoadFeatureFlagsV1() {
+  const now = Date.now();
+  if (now - (__tmFlagsV1.lastAt || 0) < (__tmFlagsV1.ttlMs || 5000))
+    return __tmFlagsV1;
+  __tmFlagsV1.lastAt = now;
+
+  try {
+    const mod = await import("./models/admin/PlatformConfig.js");
+    const PlatformConfig = mod.default || null;
+    if (!PlatformConfig) return __tmFlagsV1;
+
+    const doc = await PlatformConfig.findOne({
+      key: "feature_flags",
+      status: "published",
+    })
+      .select("data updatedAt")
+      .lean();
+
+    __tmFlagsV1.flags = doc && doc.data ? doc.data : null;
+    return __tmFlagsV1;
+  } catch (_e) {
+    return __tmFlagsV1; // fail-open
+  }
+}
+
+function __tmIsAdminPathV1(req) {
+  const u =
+    req && (req.originalUrl || req.url)
+      ? String(req.originalUrl || req.url)
+      : "";
+  return !!u && u.startsWith("/api/admin");
+}
+
+function __tmFlagEnabledV1(flags, key) {
+  try {
+    const v = flags && flags[key];
+    if (v == null) return true; // default allow (SSoT not set)
+    if (typeof v === "boolean") return v;
+    if (typeof v === "object" && v.enabled != null) return !!v.enabled;
+    return true;
+  } catch (_e) {
+    return true;
+  }
+}
+
+function __tmBlockFeatureV1(res, featureKey) {
+  // držíme to jako "not_found", aby to nepálilo info ven (a je to podobný jako vypnutý modul)
+  return res.status(404).json({
+    success: false,
+    status: "not_found",
+    message: `Modul je vypnutý: ${featureKey}`,
+  });
+}
+
+app.use(async (req, res, next) => {
+  try {
+    if (__tmIsAdminPathV1(req)) return next(); // admin always allowed
+
+    const u =
+      req && (req.originalUrl || req.url)
+        ? String(req.originalUrl || req.url)
+        : "";
+    if (!u) return next();
+
+    const st = await __tmLoadFeatureFlagsV1();
+    const flags = st ? st.flags : null;
+
+    // map: URL prefix -> feature flag key
+    const rules = [
+      { prefix: "/api/market", key: "marketplace" },
+      { prefix: "/api/listings", key: "marketplace" },
+      { prefix: "/api/digital", key: "digital" },
+      { prefix: "/api/canvas", key: "canvas" },
+      { prefix: "/api/flixy", key: "flixy" },
+      { prefix: "/api/funnels", key: "funnels" },
+      { prefix: "/api/affiliate", key: "affiliate" },
+      { prefix: "/api/stories", key: "stories" },
+      { prefix: "/api/messenger", key: "messenger" },
+      { prefix: "/api/calls", key: "calls" },
+      { prefix: "/api/ai", key: "ai" },
+    ];
+
+    for (const r of rules) {
+      if (u.startsWith(r.prefix)) {
+        if (!__tmFlagEnabledV1(flags, r.key)) {
+          return __tmBlockFeatureV1(res, r.key);
+        }
+        break;
+      }
+    }
+
+    return next();
+  } catch (_e) {
+    return next(); // fail-open
+  }
+});
+// /TM_PLATFORM_FEATURE_FLAGS_GATE_V1
+
+app.use(`${API_PREFIX}/`, apiLimiter);
+
+// Rate limit – AUTH
+const authLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: RATE_LIMIT_AUTH,
+  message: { message: "Příliš mnoho pokusů, zkus to prosím později." },
+});
+app.use(`${API_PREFIX}/auth/`, authLimiter);
+
+// Rate limit – PAYMENTS
+const paymentsLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: RATE_LIMIT_PAYMENTS,
+  message: {
+    message: "Příliš mnoho platebních požadavků, zkus to za chvíli znovu.",
+  },
+});
+
+// ROOT + HEALTH + PUBLIC INFO ENDPOINTY
+app.get("/", (req, res, next) => {
+  try {
+    const accept = String(req.headers?.accept || "");
+    const wantsJson =
+      accept.includes("application/json") ||
+      String(req.query?.format || "").toLowerCase() === "json";
+
+    if (!wantsJson) return next();
+  } catch (_) {
+    return next();
+  }
+
+  res.json({
+    message: "Vítej v Trezzo API 🚀",
+    docs: `${API_PREFIX}/health`,
+    version: APP_VERSION,
+    env: NODE_ENV,
+    instance: INSTANCE_NAME,
+    publicBaseUrl: PUBLIC_BASE_URL,
+    frontendUrl: FRONTEND_URL,
+    hostname: os.hostname(),
+    requestId: req.requestId,
+  });
+});
+
+app.get(`${API_PREFIX}/health/live`, (req, res) => {
+  res.json({
+    status: "live",
+    message: "Proces běží.",
+    startedAt: SERVER_STARTED_AT.toISOString(),
+    now: nowIso(),
+    uptimeSeconds: process.uptime(),
+    instance: INSTANCE_NAME,
+    env: NODE_ENV,
+    requestId: req.requestId,
+  });
+});
+
+app.get(`${API_PREFIX}/health/ready`, async (req, res) => {
+  try {
+    await ensureDataDir();
+
+    let mongo = null;
+    try {
+      mongo = getMongoHealth();
+    } catch (mongoErr) {
+      if (LOG_LEVEL === "debug")
+        console.error("⚠️ getMongoHealth error v /health/ready:", mongoErr);
+      mongo = { status: "unknown", error: "MONGO_STATUS_ERROR" };
+    }
+
+    return res.json({
+      status: "ready",
+      message: "Trezzo backend je připraven přijímat požadavky.",
+      version: APP_VERSION,
+      instance: INSTANCE_NAME,
+      env: NODE_ENV,
+      uptimeSeconds: process.uptime(),
+      startedAt: SERVER_STARTED_AT.toISOString(),
+      mongo,
+      requestId: req.requestId,
+    });
+  } catch (err) {
+    console.error("❌ READY CHECK FAILED:", err);
+    return res.status(503).json({
+      status: "degraded",
+      message: "Backend není plně připraven (chyba při přístupu k datům).",
+      error: "DATA_ACCESS_ERROR",
+      instance: INSTANCE_NAME,
+      env: NODE_ENV,
+      requestId: req.requestId,
+    });
+  }
+});
+
+app.get(`${API_PREFIX}/health`, async (req, res) => {
+  let mongo = null;
+  try {
+    mongo = getMongoHealth();
+  } catch (mongoErr) {
+    if (LOG_LEVEL === "debug")
+      console.error("⚠️ getMongoHealth error v /health:", mongoErr);
+    mongo = { status: "unknown", error: "MONGO_STATUS_ERROR" };
+  }
+
+  res.json({
+    status: "ok",
+    message: "Trezzo backend běží.",
+    version: APP_VERSION,
+    env: NODE_ENV,
+    instance: INSTANCE_NAME,
+    uptimeSeconds: process.uptime(),
+    timestamp: nowIso(),
+    envInfo: {
+      port: PORT,
+      corsOrigin: CORS_ORIGIN,
+      socketOrigin: SOCKET_ORIGIN,
+      frontendUrl: FRONTEND_URL,
+      dataDir: DATA_DIR,
+      categoriesFile: CATEGORIES_FILE,
+      cartsFile: CARTS_FILE,
+      ordersFile: ORDERS_FILE,
+      defaultCurrency: DEFAULT_CURRENCY,
+      supportedCurrencies: SUPPORTED_CURRENCIES,
+      defaultLocale: DEFAULT_LOCALE,
+      defaultTimezone: DEFAULT_TIMEZONE,
+      csrfEnabled: CSRF_ENABLED,
+      csrfCookieName: CSRF_COOKIE_NAME,
+      csrfHeaderName: CSRF_HEADER_NAME,
+    },
+    modules: {
+      auth: true,
+      users: true,
+      adminApi: true,
+      adminUsers: true,
+      adminOverview: true,
+      adminAudit: true,
+      adminPayments: true,
+      adminDashboard: true,
+      free: true,
+      plus: true,
+      biz: true,
+      messenger: true,
+      calls: true,
+      payments: true,
+      categories: ENABLE_CATEGORIES_MODULE,
+      aiAssistant: ENABLE_AI_LISTING_HELPER,
+      cart: true,
+      orders: true,
+      digitalPurchases: true,
+    },
+    rateLimits: {
+      api: RATE_LIMIT_API,
+      auth: RATE_LIMIT_AUTH,
+      payments: RATE_LIMIT_PAYMENTS,
+    },
+    featureFlags: {
+      ENABLE_AI_LISTING_HELPER,
+      ENABLE_CATEGORIES_MODULE,
+      ENABLE_TEST_USERS,
+    },
+    freeFirst: {
+      defaultAccountType: DEFAULT_ACCOUNT_TYPE,
+      publicRegisterTypes: PUBLIC_REGISTER_TYPES,
+    },
+    mongo,
+    requestId: req.requestId,
+  });
+});
+
+app.get(`${API_PREFIX}/test`, (req, res) => {
+  res.json({ message: "Test OK", at: nowIso(), requestId: req.requestId });
+});
+
+app.get(`${API_PREFIX}/version`, (req, res) => {
+  res.json({
+    version: APP_VERSION,
+    env: NODE_ENV,
+    instance: INSTANCE_NAME,
+    requestId: req.requestId,
+  });
+});
+
+app.get(`${API_PREFIX}/_info/public-config`, (req, res) => {
+  res.json({
+    ...PUBLIC_CONFIG,
+    startedAt: SERVER_STARTED_AT.toISOString(),
+    requestId: req.requestId,
+  });
+});
+
+// DEV DEBUG ENDPOINT – config dump
+if (IS_DEV) {
+  app.get(`${API_PREFIX}/_debug/config`, (req, res) => {
+    res.json({
+      env: NODE_ENV,
+      instance: INSTANCE_NAME,
+      port: PORT,
+      logLevel: LOG_LEVEL,
+      requestLogs: REQUEST_LOGS,
+      ...PUBLIC_CONFIG,
+      dataDir: DATA_DIR,
+      files: {
+        categoriesFile: CATEGORIES_FILE,
+        cartsFile: CARTS_FILE,
+        ordersFile: ORDERS_FILE,
+      },
+      csrf: {
+        enabled: CSRF_ENABLED,
+        cookieName: CSRF_COOKIE_NAME,
+        headerName: CSRF_HEADER_NAME,
+      },
+      freeFirst: {
+        defaultAccountType: DEFAULT_ACCOUNT_TYPE,
+        publicRegisterTypes: PUBLIC_REGISTER_TYPES,
+      },
+      requestId: req.requestId,
+    });
+  });
+}
+
+// AUTH – helper: account locked?
+function isAccountLocked(user) {
+  if (!user || !user.lockedUntil) return false;
+  const lockedUntilDate = new Date(user.lockedUntil);
+  return lockedUntilDate > new Date();
+}
+
+// AUTH – REGISTRACE (legacy file-based) – sjednoceno přes passwordUtils
+app.post(`${API_PREFIX}/auth/register`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const { email, password, accountType } = req.body || {};
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    const normalizedEmail = normalizeEmail(email);
+    const rawPlan = (accountType || "").toUpperCase().trim();
+
+    if (!normalizedEmail || !password) {
+      return res
+        .status(400)
+        .json({ message: "Chybí povinné údaje (e-mail, heslo)." });
+    }
+
+    if (!validateEmail(normalizedEmail)) {
+      return res.status(400).json({ message: "Zadej prosím platný e-mail." });
+    }
+
+    let plan = rawPlan || DEFAULT_ACCOUNT_TYPE;
+    if (!PUBLIC_REGISTER_TYPES.includes(plan)) {
+      return res.status(400).json({
+        message: `Na této instanci se můžeš registrovat pouze jako: ${PUBLIC_REGISTER_TYPES.join(", ")}.`,
+      });
+    }
+    if (!ACCOUNT_TYPES.includes(plan)) {
+      return res.status(400).json({
+        message: `Neplatný typ účtu. Povolené hodnoty: ${ACCOUNT_TYPES.join(", ")}`,
+      });
+    }
+
+    const passCheck = validatePasswordStrength(password);
+    if (!passCheck.valid) {
+      return res.status(400).json({
+        message: "Heslo nesplňuje bezpečnostní požadavky.",
+        errors: passCheck.errors,
+      });
+    }
+
+    const users = await loadUsersArray();
+    if (users.find((u) => normalizeEmail(u.email) === normalizedEmail)) {
+      await safeAuditLog(req, {
+        type: "auth",
+        action: "register_conflict_email_exists",
+        actorEmail: normalizedEmail,
+        ip: clientIp,
+        userAgent,
+        meta: { accountType: plan },
+      });
+      return res
+        .status(409)
+        .json({ message: "Uživatel s tímto e-mailem již existuje." });
+    }
+
+    const hashedPassword = await hashPassword(password);
+    const now = nowIso();
+
+    const emailVerifyToken = crypto.randomBytes(32).toString("hex");
+    const emailVerifyExpiresAt = minutesFromNow(60 * 24);
+
+    const newUser = {
+      email: normalizedEmail,
+      password: hashedPassword,
+      accountType: plan,
+      createdAt: now,
+      lastLoginAt: null,
+      loginCount: 0,
+      isTwoFAEnabled: false,
+      twoFAMethod: null,
+      isVerified: false,
+      isBanned: false,
+      status: "active",
+      failedLoginAttempts: 0,
+      lastFailedLoginAt: null,
+      lockedUntil: null,
+      passwordResetToken: null,
+      passwordResetExpiresAt: null,
+      emailVerifyToken,
+      emailVerifyExpiresAt,
+      lastLoginIp: null,
+      lastLoginUserAgent: null,
+    };
+
+    users.push(newUser);
+    await writeJsonSafe(USERS_FILE, users);
+
+    console.log(
+      `👤 Registrace nového uživatele: ${normalizedEmail} [${plan}] IP=${clientIp} UA=${userAgent}`,
+    );
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "register_success",
+      actorEmail: normalizedEmail,
+      ip: clientIp,
+      userAgent,
+      meta: { accountType: plan },
+    });
+
+    try {
+      await sendEmailVerificationEmail(normalizedEmail, emailVerifyToken);
+    } catch (mailErr) {
+      console.error("⚠️ Nepodařilo se odeslat ověřovací e-mail:", mailErr);
+    }
+
+    return res.status(201).json({
+      message:
+        "Registrace úspěšná. Zkontroluj e-mailovou schránku a potvrď svůj e-mail.",
+      requiresEmailVerification: true,
+      accountType: plan,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – CHECK EMAIL
+app.get(`${API_PREFIX}/auth/check-email`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const rawEmail = req.query.email;
+    const normalizedEmail = normalizeEmail(rawEmail);
+
+    if (!normalizedEmail || !validateEmail(normalizedEmail)) {
+      return res.status(400).json({ message: "Zadej platný e-mail." });
+    }
+
+    const users = await loadUsersArray();
+    const exists = users.some(
+      (u) => normalizeEmail(u.email) === normalizedEmail,
+    );
+
+    return res.json({ exists });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – VERIFY EMAIL
+app.get(`${API_PREFIX}/auth/verify-email`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const token = req.query.token;
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    if (!token || typeof token !== "string") {
+      return res
+        .status(400)
+        .json({ message: "Chybí nebo je neplatný verify token." });
+    }
+
+    const users = await loadUsersArray();
+    const nowDate = new Date();
+
+    const userIndex = users.findIndex((u) => u.emailVerifyToken === token);
+    const user = userIndex === -1 ? null : users[userIndex];
+
+    if (!user) {
+      await safeAuditLog(req, {
+        type: "security",
+        action: "verify_email_invalid_token",
+        actorEmail: null,
+        ip: clientIp,
+        userAgent,
+        meta: { tokenSnippet: token.slice(0, 6) },
+      });
+      return res.status(400).json({ message: "Neplatný ověřovací odkaz." });
+    }
+
+    if (
+      !user.emailVerifyExpiresAt ||
+      new Date(user.emailVerifyExpiresAt) < nowDate
+    ) {
+      await safeAuditLog(req, {
+        type: "security",
+        action: "verify_email_expired_token",
+        actorEmail: user.email,
+        ip: clientIp,
+        userAgent,
+      });
+      return res.status(400).json({
+        message:
+          "Ověřovací odkaz expiroval. Přihlášení ti nabídne možnost poslat nový odkaz.",
+      });
+    }
+
+    user.isVerified = true;
+    user.emailVerifyToken = null;
+    user.emailVerifyExpiresAt = null;
+
+    users[userIndex] = user;
+    await writeJsonSafe(USERS_FILE, users);
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "verify_email_success",
+      actorEmail: user.email,
+      ip: clientIp,
+      userAgent,
+    });
+
+    return res.json({
+      message: "E-mail byl úspěšně ověřen. Můžeš se přihlásit.",
+      isVerified: true,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – RESEND VERIFICATION
+app.post(`${API_PREFIX}/auth/resend-verification`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const { email } = req.body || {};
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    const normalizedEmail = normalizeEmail(email);
+    if (!normalizedEmail || !validateEmail(normalizedEmail)) {
+      return res.status(400).json({ message: "Zadej platný e-mail." });
+    }
+
+    const users = await loadUsersArray();
+    const userIndex = users.findIndex(
+      (u) => normalizeEmail(u.email) === normalizedEmail,
+    );
+    const user = userIndex === -1 ? null : users[userIndex];
+
+    if (!user) {
+      await safeAuditLog(req, {
+        type: "auth",
+        action: "resend_verification_email_not_found",
+        actorEmail: normalizedEmail,
+        ip: clientIp,
+        userAgent,
+      });
+      return res.json({
+        message:
+          "Pokud u nás e-mail existuje, poslali jsme nový ověřovací odkaz.",
+      });
+    }
+
+    if (user.isVerified) {
+      return res.status(400).json({
+        message: "E-mail už je ověřený. Můžeš se normálně přihlásit.",
+      });
+    }
+
+    const newToken = crypto.randomBytes(32).toString("hex");
+    const newExpires = minutesFromNow(60 * 24);
+
+    user.emailVerifyToken = newToken;
+    user.emailVerifyExpiresAt = newExpires;
+
+    users[userIndex] = user;
+    await writeJsonSafe(USERS_FILE, users);
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "resend_verification_email",
+      actorEmail: user.email,
+      ip: clientIp,
+      userAgent,
+      meta: { expiresAt: newExpires },
+    });
+
+    try {
+      await sendEmailVerificationEmail(user.email, newToken);
+    } catch (mailErr) {
+      console.error(
+        "⚠️ Nepodařilo se odeslat ověřovací e-mail (resend):",
+        mailErr,
+      );
+    }
+
+    return res.json({
+      message:
+        "Pokud u nás e-mail existuje, poslali jsme nový ověřovací odkaz.",
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – LOGIN (legacy file-based) – sjednoceno přes passwordUtils + postupný rehash
+
+// TM_DEV_LOGIN_2FA_V1 (DEV-only helper): one-shot login with OTP -> issues cookie immediately
+app.post(`${API_PREFIX}/dev/auth/login-2fa`, async (req, res) => {
+  try {
+    // hard DEV guard
+    if (IS_PROD)
+      return res.status(404).json({ success: false, message: "Not found." });
+
+    const { email, password, otp } = req.body || {};
+    if (!email || !password || !otp) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Missing email/password/otp." });
+    }
+
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    const users = await loadUsersArray();
+    const normalizedEmail = normalizeEmail(email);
+    const userIndex = users.findIndex(
+      (u) => normalizeEmail(u.email) === normalizedEmail,
+    );
+    const user = userIndex === -1 ? null : users[userIndex];
+
+    if (!user)
+      return res
+        .status(400)
+        .json({ success: false, message: "Špatný e-mail nebo heslo." });
+    if (isAccountLocked(user))
+      return res
+        .status(423)
+        .json({ success: false, message: "Účet je dočasně zablokován." });
+
+    const match = await verifyPassword(password, user.password);
+    if (!match)
+      return res
+        .status(400)
+        .json({ success: false, message: "Špatný e-mail nebo heslo." });
+
+    // If 2FA not enabled -> behave like normal
+    const needs2FA = !!user.isTwoFAEnabled;
+
+    // Validate OTP via authController logic if available (preferred), otherwise deny.
+    // We don't import controllers here, so we only allow if user has isTwoFAEnabled=false OR server.js has a verifier.
+    if (needs2FA) {
+      // minimal deterministic: reuse require2FA TOTP verifier if present in server.js scope
+      // If you don't have a verifier in server.js legacy mode, this endpoint will return explicit error.
+      if (typeof verifyTotpCode !== "function") {
+        return res.status(500).json({
+          success: false,
+          message:
+            "2FA verifier missing in server.js. Use authRoutes /api/auth/2fa/verify flow after fixing pre-auth cookie.",
+        });
+      }
+      const ok = await verifyTotpCode(user, String(otp));
+      if (!ok)
+        return res.status(403).json({
+          success: false,
+          message: "Neplatný 2FA kód.",
+          require2FA: true,
+        });
+    }
+
+    // Issue session + cookie (same style as legacy login)
+    const sessions = await loadSessionsArray();
+    const sessionId = crypto.randomUUID
+      ? crypto.randomUUID()
+      : crypto.randomBytes(16).toString("hex");
+
+    sessions.push({
+      id: sessionId,
+      email: user.email,
+      createdAt: nowIso(),
+      lastSeenAt: nowIso(),
+      ip: clientIp,
+      userAgent,
+      revoked: false,
+    });
+    await writeJsonSafe(SESSIONS_FILE, sessions);
+
+    const tokenPayload = {
+      email: user.email,
+      accountType: user.accountType,
+      isTwoFAEnabled: !!user.isTwoFAEnabled,
+      twoFAValid: true,
+      sessionId,
+    };
+
+    const token = generateJwtToken(tokenPayload);
+
+    // IMPORTANT: cookie name must match frontend (same as elsewhere)
+    const __tmDevCookieName = ENV.JWT_COOKIE_NAME || "trezzo_jwt";
+    const __tmDevCookieOpts = {
+      httpOnly: true,
+      sameSite: COOKIE_SAME_SITE,
+      secure: COOKIE_SECURE,
+      path: "/",
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    };
+    if (COOKIE_DOMAIN && COOKIE_DOMAIN !== "localhost") {
+      __tmDevCookieOpts.domain = COOKIE_DOMAIN;
+    }
+    res.cookie(__tmDevCookieName, token, __tmDevCookieOpts);
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "dev_login_2fa_success",
+      actorEmail: user.email,
+      ip: clientIp,
+      userAgent,
+      meta: { accountType: user.accountType, sessionId },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "DEV login+2FA OK.",
+      accountType: user.accountType,
+      sessionId,
+    });
+  } catch (err) {
+    console.error("TM_DEV_LOGIN_2FA_V1 error:", err?.message || err);
+    return res
+      .status(500)
+      .json({ success: false, message: "DEV login-2fa failed." });
+  }
+});
+
+app.post(`${API_PREFIX}/auth/login`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const { email, password } = req.body || {};
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    if (!email || !password)
+      return res.status(400).json({ message: "Zadej e-mail i heslo." });
+
+    const users = await loadUsersArray();
+    const normalizedEmail = normalizeEmail(email);
+
+    const userIndex = users.findIndex(
+      (u) => normalizeEmail(u.email) === normalizedEmail,
+    );
+    const user = userIndex === -1 ? null : users[userIndex];
+
+    if (!user) {
+      await safeAuditLog(req, {
+        type: "auth",
+        action: "login_failed_user_not_found",
+        actorEmail: normalizedEmail,
+        ip: clientIp,
+        userAgent,
+      });
+      return res.status(400).json({ message: "Špatný e-mail nebo heslo." });
+    }
+
+    if (isAccountLocked(user)) {
+      await safeAuditLog(req, {
+        type: "auth",
+        action: "login_blocked_locked_account",
+        actorEmail: user.email,
+        ip: clientIp,
+        userAgent,
+        meta: { lockedUntil: user.lockedUntil },
+      });
+
+      try {
+        await sendSecurityAlertEmail(user.email, "account_locked", {
+          ip: clientIp,
+          userAgent,
+          lockedUntil: user.lockedUntil,
+        });
+      } catch (mailErr) {
+        console.error(
+          "⚠️ Nepodařilo se odeslat account_locked e-mail:",
+          mailErr,
+        );
+      }
+
+      return res.status(423).json({
+        message:
+          "Účet byl dočasně zablokován kvůli příliš mnoha neúspěšným pokusům. Zkus to prosím později.",
+      });
+    }
+
+    const match = await verifyPassword(password, user.password);
+    if (!match) {
+      const now = new Date();
+      const lastFail = user.lastFailedLoginAt
+        ? new Date(user.lastFailedLoginAt)
+        : null;
+
+      if (!lastFail || now - lastFail > LOCKOUT_WINDOW_MINUTES * 60 * 1000) {
+        user.failedLoginAttempts = 1;
+      } else {
+        user.failedLoginAttempts = (user.failedLoginAttempts || 0) + 1;
+      }
+
+      user.lastFailedLoginAt = nowIso();
+
+      if (user.failedLoginAttempts >= MAX_FAILED_LOGIN) {
+        user.lockedUntil = minutesFromNow(LOCKOUT_DURATION_MINUTES);
+
+        await safeAuditLog(req, {
+          type: "security",
+          action: "account_locked_too_many_failed_logins",
+          actorEmail: user.email,
+          ip: clientIp,
+          userAgent,
+          meta: {
+            failedLoginAttempts: user.failedLoginAttempts,
+            lockedUntil: user.lockedUntil,
+          },
+        });
+
+        try {
+          await sendSecurityAlertEmail(user.email, "account_locked", {
+            ip: clientIp,
+            userAgent,
+            failedAttempts: user.failedLoginAttempts,
+            lockedUntil: user.lockedUntil,
+          });
+        } catch (mailErr) {
+          console.error(
+            "⚠️ Nepodařilo se odeslat account_locked e-mail:",
+            mailErr,
+          );
+        }
+      } else {
+        await safeAuditLog(req, {
+          type: "auth",
+          action: "login_failed_bad_password",
+          actorEmail: normalizedEmail,
+          targetEmail: user.email,
+          ip: clientIp,
+          userAgent,
+          meta: { failedLoginAttempts: user.failedLoginAttempts },
+        });
+      }
+
+      users[userIndex] = user;
+      await writeJsonSafe(USERS_FILE, users);
+
+      return res.status(400).json({ message: "Špatný e-mail nebo heslo." });
+    }
+
+    // ✅ successful login bookkeeping
+    const previousIp = user.lastLoginIp || null;
+    const previousUserAgent = user.lastLoginUserAgent || null;
+
+    user.failedLoginAttempts = 0;
+    user.lastFailedLoginAt = null;
+    user.lockedUntil = null;
+
+    // ✅ rehash if cost upgraded (only if passwordUtils says so)
+    try {
+      if (needsRehash(user.password)) {
+        const newHash = await hashPassword(password);
+        user.password = newHash;
+        await safeAuditLog(req, {
+          type: "security",
+          action: "password_rehashed_with_higher_cost",
+          actorEmail: user.email,
+          ip: clientIp,
+          userAgent,
+        });
+      }
+    } catch (rehashErr) {
+      if (LOG_LEVEL === "debug") console.error("⚠️ Rehash error:", rehashErr);
+    }
+
+    user.lastLoginAt = nowIso();
+    user.loginCount = (user.loginCount || 0) + 1;
+    user.lastLoginIp = clientIp;
+    user.lastLoginUserAgent = userAgent;
+
+    const sessions = await loadSessionsArray();
+    const sessionId = crypto.randomUUID
+      ? crypto.randomUUID()
+      : crypto.randomBytes(16).toString("hex");
+
+    const newSession = {
+      id: sessionId,
+      email: user.email,
+      createdAt: nowIso(),
+      lastSeenAt: nowIso(),
+      ip: clientIp,
+      userAgent,
+      revoked: false,
+    };
+    sessions.push(newSession);
+    await writeJsonSafe(SESSIONS_FILE, sessions);
+
+    const tokenPayload = {
+      email: user.email,
+      accountType: user.accountType,
+      isTwoFAEnabled: !!user.isTwoFAEnabled,
+      sessionId,
+    };
+
+    const token = generateJwtToken(tokenPayload);
+
+    users[userIndex] = user;
+    await writeJsonSafe(USERS_FILE, users);
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "login_success",
+      actorEmail: user.email,
+      ip: clientIp,
+      userAgent,
+      meta: { accountType: user.accountType, sessionId },
+    });
+
+    try {
+      await sendSecurityAlertEmail(user.email, "login_alert", {
+        ip: clientIp,
+        userAgent,
+        time: nowIso(),
+      });
+    } catch (mailErr) {
+      console.error("⚠️ Nepodařilo se odeslat login_alert e-mail:", mailErr);
+    }
+
+    const isIpChanged = previousIp && previousIp !== clientIp;
+    const isUaChanged = previousUserAgent && previousUserAgent !== userAgent;
+
+    if (isIpChanged || isUaChanged) {
+      try {
+        await sendSecurityAlertEmail(user.email, "suspicious_login", {
+          ip: clientIp,
+          userAgent,
+          previousIp,
+          previousUserAgent,
+          time: nowIso(),
+        });
+      } catch (mailErr) {
+        console.error(
+          "⚠️ Nepodařilo se odeslat suspicious_login e-mail:",
+          mailErr,
+        );
+      }
+    }
+
+    return res.json({
+      message: "Přihlášení úspěšné.",
+      token,
+      accountType: user.accountType,
+      isTwoFAEnabled: !!user.isTwoFAEnabled,
+      isVerified: !!user.isVerified,
+      sessionId,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – CHANGE PASSWORD (legacy file-based) – sjednoceno přes passwordUtils
+app.post(
+  `${API_PREFIX}/auth/change-password`,
+  authenticateToken,
+  attachUser,
+  async (req, res, next) => {
+    if (!USE_LEGACY_FILE_AUTH) return next();
+    try {
+      const { currentPassword, newPassword } = req.body || {};
+      const clientIp = getClientIp(req);
+      const userAgent = getUserAgent(req);
+
+      if (!currentPassword || !newPassword) {
+        return res
+          .status(400)
+          .json({ message: "Chybí aktuální heslo nebo nové heslo." });
+      }
+
+      const passCheck = validatePasswordStrength(newPassword);
+      if (!passCheck.valid) {
+        return res.status(400).json({
+          message: "Nové heslo nesplňuje bezpečnostní požadavky.",
+          errors: passCheck.errors,
+        });
+      }
+
+      const users = await loadUsersArray();
+      const currentEmail = normalizeEmail(req.user.email);
+
+      const userIndex = users.findIndex(
+        (u) => normalizeEmail(u.email) === currentEmail,
+      );
+      const user = userIndex === -1 ? null : users[userIndex];
+
+      if (!user)
+        return res.status(404).json({ message: "Uživatel nenalezen." });
+
+      const match = await verifyPassword(currentPassword, user.password);
+      if (!match) {
+        await safeAuditLog(req, {
+          type: "auth",
+          action: "change_password_failed_bad_current",
+          actorEmail: user.email,
+          ip: clientIp,
+          userAgent,
+        });
+        return res.status(400).json({ message: "Aktuální heslo nesouhlasí." });
+      }
+
+      user.password = await hashPassword(newPassword);
+      user.lastPasswordChangeAt = nowIso();
+
+      users[userIndex] = user;
+      await writeJsonSafe(USERS_FILE, users);
+
+      await safeAuditLog(req, {
+        type: "auth",
+        action: "change_password_success",
+        actorEmail: user.email,
+        ip: clientIp,
+        userAgent,
+      });
+
+      try {
+        await sendSecurityAlertEmail(user.email, "password_changed", {
+          ip: clientIp,
+          userAgent,
+          time: nowIso(),
+        });
+      } catch (mailErr) {
+        console.error(
+          "⚠️ Nepodařilo se odeslat password_changed e-mail:",
+          mailErr,
+        );
+      }
+
+      return res.json({ message: "Heslo bylo úspěšně změněno." });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// AUTH – FORGOT PASSWORD
+app.post(`${API_PREFIX}/auth/forgot-password`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const { email } = req.body || {};
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    const normalizedEmail = normalizeEmail(email);
+    if (!normalizedEmail || !validateEmail(normalizedEmail)) {
+      return res.status(400).json({ message: "Zadej platný e-mail." });
+    }
+
+    const users = await loadUsersArray();
+    const userIndex = users.findIndex(
+      (u) => normalizeEmail(u.email) === normalizedEmail,
+    );
+    const user = userIndex === -1 ? null : users[userIndex];
+
+    if (!user) {
+      await safeAuditLog(req, {
+        type: "auth",
+        action: "forgot_password_email_not_found",
+        actorEmail: normalizedEmail,
+        ip: clientIp,
+        userAgent,
+      });
+      return res.json({
+        message:
+          "Pokud u nás e-mail existuje, poslali jsme ti instrukce pro reset hesla.",
+      });
+    }
+
+    const resetToken = crypto.randomBytes(32).toString("hex");
+    const expiresAt = minutesFromNow(30);
+
+    user.passwordResetToken = resetToken;
+    user.passwordResetExpiresAt = expiresAt;
+
+    users[userIndex] = user;
+    await writeJsonSafe(USERS_FILE, users);
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "forgot_password_token_generated",
+      actorEmail: user.email,
+      ip: clientIp,
+      userAgent,
+      meta: { expiresAt },
+    });
+
+    try {
+      await sendPasswordResetEmail(user.email, resetToken);
+    } catch (mailErr) {
+      console.error("⚠️ Nepodařilo se odeslat password_reset e-mail:", mailErr);
+    }
+
+    if (IS_DEV) {
+      console.log(
+        `🔐 [DEV] Password reset token pro ${user.email}: ${resetToken} (platný do ${expiresAt})`,
+      );
+    }
+
+    return res.json({
+      message:
+        "Pokud u nás e-mail existuje, poslali jsme ti instrukce pro reset hesla.",
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – RESET PASSWORD (sjednoceno přes passwordUtils)
+app.post(`${API_PREFIX}/auth/reset-password`, async (req, res, next) => {
+  if (!USE_LEGACY_FILE_AUTH) return next();
+  try {
+    const { token, newPassword } = req.body || {};
+    const clientIp = getClientIp(req);
+    const userAgent = getUserAgent(req);
+
+    if (!token || !newPassword) {
+      return res
+        .status(400)
+        .json({ message: "Chybí reset token nebo nové heslo." });
+    }
+
+    const passCheck = validatePasswordStrength(newPassword);
+    if (!passCheck.valid) {
+      return res.status(400).json({
+        message: "Nové heslo nesplňuje bezpečnostní požadavky.",
+        errors: passCheck.errors,
+      });
+    }
+
+    const users = await loadUsersArray();
+    const nowDate = new Date();
+
+    const userIndex = users.findIndex((u) => u.passwordResetToken === token);
+    const user = userIndex === -1 ? null : users[userIndex];
+
+    if (!user) {
+      await safeAuditLog(req, {
+        type: "security",
+        action: "reset_password_invalid_token",
+        actorEmail: null,
+        ip: clientIp,
+        userAgent,
+      });
+      return res.status(400).json({ message: "Neplatný reset token." });
+    }
+
+    if (
+      !user.passwordResetExpiresAt ||
+      new Date(user.passwordResetExpiresAt) < nowDate
+    ) {
+      await safeAuditLog(req, {
+        type: "security",
+        action: "reset_password_expired_token",
+        actorEmail: user.email,
+        ip: clientIp,
+        userAgent,
+      });
+      return res.status(400).json({ message: "Reset token expiroval." });
+    }
+
+    user.password = await hashPassword(newPassword);
+    user.lastPasswordChangeAt = nowIso();
+    user.passwordResetToken = null;
+    user.passwordResetExpiresAt = null;
+    user.failedLoginAttempts = 0;
+    user.lockedUntil = null;
+    user.lastFailedLoginAt = null;
+
+    users[userIndex] = user;
+    await writeJsonSafe(USERS_FILE, users);
+
+    await safeAuditLog(req, {
+      type: "auth",
+      action: "reset_password_success",
+      actorEmail: user.email,
+      ip: clientIp,
+      userAgent,
+    });
+
+    try {
+      await sendSecurityAlertEmail(user.email, "password_changed", {
+        ip: clientIp,
+        userAgent,
+        time: nowIso(),
+      });
+    } catch (mailErr) {
+      console.error(
+        "⚠️ Nepodařilo se odeslat password_changed e-mail po resetu:",
+        mailErr,
+      );
+    }
+
+    return res.json({ message: "Heslo bylo úspěšně resetováno." });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// AUTH – /me (legacy file-based)
+app.get(
+  `${API_PREFIX}/auth/me`,
+  authenticateToken,
+  attachUser,
+  async (req, res, next) => {
+    try {
+      // keep legacy headers (frontend expects these)
+      res.setHeader("X-Auth-Router", "ultra-full-v2.1");
+      res.setHeader("X-Auth-Cookie", ENV.JWT_COOKIE_NAME || "trezzo_jwt");
+      res.setHeader("X-Auth-Envelope", "serverjs-v2");
+
+      if (!req.user) {
+        return authRequired(res, req, "Nepřihlášený uživatel.");
+      }
+      const __u = req.user;
+      const safeUser = {
+        id: __u?.id || __u?._id || __u?.userId || null,
+        email: __u?.email || null,
+        name:
+          __u?.name ||
+          __u?.fullName ||
+          __u?.displayName ||
+          (__u?.email ? String(__u.email).split("@")[0] : null),
+        accountType: String(
+          __u?.accountType ||
+            __u?.plan ||
+            __u?.tier ||
+            __u?.membership ||
+            "FREE",
+        )
+          .trim()
+          .toUpperCase(),
+        roles: Array.isArray(__u?.roles) ? __u.roles : [],
+        avatarUrl:
+          typeof __u?.avatarUrl === "string" &&
+          __u.avatarUrl.startsWith("data:")
+            ? null
+            : __u?.avatarUrl || null,
+      };
+      return res.status(200).json({ success: true, user: safeUser });
+    } catch (e) {
+      return next(e);
+    }
+  },
+);
+
+// MODULÁRNÍ API ROUTES
+app.use(
+  `${API_PREFIX}/free/account`,
+  authenticateToken,
+  attachUser,
+  freeAccountRoutes,
+);
+app.use(
+  `${API_PREFIX}/free/funnels`,
+  authenticateToken,
+  attachUser,
+  freeFunnelsRoutes,
+);
+
+app.use(
+  `${API_PREFIX}/branding`,
+  authenticateToken,
+  attachUser,
+  brandingRoutes,
+);
+app.use(
+  `${API_PREFIX}/activity`,
+  authenticateToken,
+  attachUser,
+  activityRoutes,
+);
+
+app.use(`${API_PREFIX}/listings`, authenticateToken, attachUser, listingRoutes);
+app.use(`${API_PREFIX}/public`, publicListingRoutes);
+// LEGACY public listings mount disabled to avoid shadowing DB router:
+// app.use(`${API_PREFIX}/public/listings`, listingRoutes);
+
+if (ENABLE_CATEGORIES_MODULE) {
+  app.use(`${API_PREFIX}/categories`, categoryRoutes);
+  app.use(`${API_PREFIX}/public/categories`, categoryRoutes);
+} else {
+  console.warn(
+    "⚠️ Categories module je vypnutý (ENABLE_CATEGORIES_MODULE=false).",
+  );
+}
+
+app.use(`${API_PREFIX}/biz`, authenticateToken, attachUser, bizDashboardRoutes);
+
+app.use(
+  `${API_PREFIX}/biz/ledger`,
+  authenticateToken,
+  attachUser,
+  bizLedgerRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/settings`,
+  authenticateToken,
+  attachUser,
+  bizSettingsRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/pipeline`,
+  authenticateToken,
+  attachUser,
+  bizPipelineRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/scoring`,
+  authenticateToken,
+  attachUser,
+  bizScoringRoutes,
+);
+app.use(`${API_PREFIX}/biz/team`, authenticateToken, attachUser, bizTeamRoutes);
+
+app.use(
+  `${API_PREFIX}/biz/activity`,
+  authenticateToken,
+  attachUser,
+  bizActivityRoutes,
+);
+
+app.use(
+  `${API_PREFIX}/biz/branding`,
+  authenticateToken,
+  attachUser,
+  bizBrandingRoutes,
+);
+
+app.use(
+  `${API_PREFIX}/account/biz`,
+  authenticateToken,
+  attachUser,
+  bizAccountCompatRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/calendar`,
+  authenticateToken,
+  attachUser,
+  bizCalendarRoutes,
+);
+app.use(`${API_PREFIX}/biz/crm`, authenticateToken, attachUser, bizCrmRoutes);
+app.use(
+  `${API_PREFIX}/biz/analytics`,
+  authenticateToken,
+  attachUser,
+  bizAnalyticsRoutes,
+);
+
+app.use(
+  `${API_PREFIX}/biz/leads`,
+  authenticateToken,
+  attachUser,
+  bizLeadsRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/tasks`,
+  authenticateToken,
+  attachUser,
+  bizTasksRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/notes`,
+  authenticateToken,
+  attachUser,
+  bizNotesRoutes,
+);
+app.use(
+  `${API_PREFIX}/biz/reminders`,
+  authenticateToken,
+  attachUser,
+  bizRemindersRoutes,
+);
+
+app.use(
+  `${API_PREFIX}/account/plus`,
+  authenticateToken,
+  attachUser,
+  plusAccountRoutes,
+);
+app.use(
+  `${API_PREFIX}/dashboard`,
+  authenticateToken,
+  attachUser,
+  dashboardPlusCompatRoutes,
+);
+app.use(
+  `${API_PREFIX}/activity`,
+  authenticateToken,
+  attachUser,
+  activityCompatRoutes,
+);
+app.use(
+  `${API_PREFIX}/digital`,
+  authenticateToken,
+  attachUser,
+  digitalOrdersCompatRoutes,
+);
+app.use(
+  `${API_PREFIX}/orders`,
+  authenticateToken,
+  attachUser,
+  ordersCompatRoutes,
+);
+app.use(`${API_PREFIX}/plus`, plusDashboardRoutes);
+app.use(
+  `${API_PREFIX}/plus/digital`,
+  authenticateToken,
+  attachUser,
+  plusDigitalRoutes,
+);
+
+app.use(`${API_PREFIX}/brand`, brandTrafficRoutes);
+app.use(`${API_PREFIX}/affiliate`, affiliateRoutes);
+app.use(`/flixy`, flixyRoutes);
+app.use(`${API_PREFIX}/flixy`, flixyRoutes);
+app.use(`${API_PREFIX}/public/flixy`, publicFlixyRouter);
+app.use(`${API_PREFIX}/v1/public/flixy`, publicFlixyRouter);
+
+// ----------------------------------------------------------------------------
+// FUNNELS (gated by Postgres DATABASE_URL)
+// ----------------------------------------------------------------------------
+function __isPlaceholderUrl(u) {
+  if (!u) return false;
+  const x = String(u);
+  return x.includes("...") || x.includes("tvoje_prisma_connection_string");
+}
+function __isPostgresUrl(u) {
+  if (!u) return false;
+  return /^postgres(ql)?:\/\//i.test(String(u));
+}
+function __isFunnelsReady() {
+  const u = process.env.DATABASE_URL;
+  if (!u) return false;
+  if (__isPlaceholderUrl(u)) return false;
+  if (!__isPostgresUrl(u)) return false;
+  return true;
+}
+
+if (__isFunnelsReady()) {
+  try {
+    const __mod = await import("./routes/funnelRoutes.js");
+    const __funnelRoutes = __mod.default;
+    const __publicFunnelRouter = __mod.publicFunnelRouter;
+
+    app.use(`${API_PREFIX}/funnels`, (req, res, next) => {
+      res.setHeader("x-trezzo-server-funnels", "server.js:gated:on");
+      next();
+    });
+    app.use(`${API_PREFIX}/funnels`, __funnelRoutes);
+    app.use(`${API_PREFIX}/public/funnels`, __publicFunnelRouter);
+
+    // legacy compat
+    app.use("/api/public/funnels", __publicFunnelRouter);
+  } catch (e) {
+    console.warn(
+      "⚠️ Funnels mount failed (will be disabled):",
+      e?.message || e,
+    );
+    const disabled = (_req, res) =>
+      res.status(503).json({
+        ok: false,
+        error: {
+          code: "FUNNELS_DISABLED",
+          message: "Funnels disabled: Postgres not available (mount failed).",
+        },
+      });
+    app.use(`${API_PREFIX}/funnels`, disabled);
+    app.use(`${API_PREFIX}/public/funnels`, disabled);
+    app.use("/api/public/funnels", disabled);
+  }
+} else {
+  console.warn("🟡 Funnels disabled (DATABASE_URL not real postgres).");
+  const disabled = (_req, res) =>
+    res.status(503).json({
+      ok: false,
+      error: {
+        code: "FUNNELS_DISABLED",
+        message: "Funnels disabled: configure real postgres DATABASE_URL.",
+      },
+    });
+  app.use(`${API_PREFIX}/funnels`, disabled);
+  app.use(`${API_PREFIX}/public/funnels`, disabled);
+  app.use("/api/public/funnels", disabled);
+}
+
+app.use(`${API_PREFIX}/public/affiliate`, publicAffiliateRouter);
+app.use(
+  `${API_PREFIX}/dashboard`,
+  authenticateToken,
+  attachUser,
+  dashboardRoutes,
+);
+
+app.use(
+  `${API_PREFIX}/messenger`,
+  authenticateToken,
+  attachUser,
+  messengerRoutes,
+);
+app.use(`${API_PREFIX}/messenger/cloud`, authenticateToken, attachUser, messengerCloudRoutes);
+app.use(`${API_PREFIX}/calls`, authenticateToken, attachUser, callRoutes);
+
+app.use(`${API_PREFIX}/2fa`, authenticateToken, attachUser, twoFARoutes);
+
+if (ENABLE_AI_LISTING_HELPER) {
+  app.use(`${API_PREFIX}/ai`, authenticateToken, attachUser, aiListingRoutes);
+} else {
+  console.warn(
+    "⚠️ AI listing helper je vypnutý (ENABLE_AI_LISTING_HELPER=false).",
+  );
+}
+
+// Stripe / payments (webhooky bez auth, ale s rate limiterem)
+app.use("/api/payments", stripeRoutes);
+app.use("/api/payments/v2", attachAdminSettingsSSoT, paymentsV2Routes);
+// TM_PAYMENTS_V2_MOUNT_BEFORE_PAYMENTS_V1
+app.use(
+  `${API_PREFIX}/payments`,
+  paymentsLimiter,
+  attachAdminSettingsSSoT,
+  stripeRoutes,
+);
+// Wallet
+app.use(API_PREFIX, walletRoutes);
+// TM_MANUAL_PAYMENTS_MOUNT_V1
+app.use(API_PREFIX, manualPaymentsRoutes);
+// -----------------------------------------------------------------------------
+//  AUTO-REPAIR TAIL (added by trezzo-fix-server-tail.sh)
+// -----------------------------------------------------------------------------
+
+// Social (PUBLIC)
+app.use(`${API_PREFIX}/social`, socialRoutes);
+
+// 404 HANDLER PRO /api/*
+
+/* TM_DEV_SEED_BIZ_LEDGER_SERVER_REMOVED_V1
+ * (Removed to avoid shadowing routes/adminDevSeedRoutes.js)
+ */
+app.use(
+  `${API_PREFIX}/admin/dev/seed`,
+  authenticateToken,
+  attachUser,
+  // TM_ADMIN_DEV_SEED_GUARD_V5
+  requireRole(["ADMIN"]),
+  require2FAAdmin,
+  adminDevSeedRoutes,
+);
+
+// Admin SSoT overrides (owner-only check lives in routes/admin/ssotAdminRoutes.js)
+app.use(
+  `${API_PREFIX}/admin/ssot`,
+  authenticateToken,
+  attachUser,
+  requireRole(["ADMIN"]),
+  require2FAAdmin,
+  ssotAdminRoutes,
+);
+// TM_ADMIN_AUDIT_MOUNT_V1
+app.use(
+  `${API_PREFIX}/admin/audit`,
+  authenticateToken,
+  attachUser,
+  requireRole(["ADMIN"]),
+  require2FAAdmin,
+  adminAuditRoutes,
+);
+
+// TM_ADMIN_PAYMENTS_MOUNT_V1
+app.use(
+  `${API_PREFIX}/admin/payments`,
+  authenticateToken,
+  attachUser,
+  requireRole(["ADMIN"]),
+  require2FAAdmin,
+  adminPaymentsRoutes,
+);
+
+// TM_ADMIN_PLATFORMCONFIG_MOUNT_V1
+app.use(
+  `${API_PREFIX}/admin/config`,
+  authenticateToken,
+  attachUser,
+  requireRole(["ADMIN"]),
+  require2FAAdmin,
+  platformConfigRoutes,
+);
+
+app.use(API_PREFIX, apiRouter);
+
+/* TM_BACKEND_SERVE_FRONTEND_DIST_V1
+ * Production SPA serving from frontend/dist.
+ * Keep API/uploads/socket routes handled above; only non-API browser GET routes fall back to index.html.
+ */
+const __tmFrontendDistDir = path.resolve(__dirname, "../frontend/dist");
+const __tmFrontendIndexFile = path.join(__tmFrontendDistDir, "index.html");
+
+const __tmFrontendStaticOptions = {
+  index: false,
+  etag: true,
+  lastModified: true,
+  maxAge: IS_PROD ? "30d" : "1h",
+  immutable: IS_PROD,
+  setHeaders(res, filePath) {
+    try {
+      const p = String(filePath || "").toLowerCase();
+      if (/\.html?$/i.test(p)) {
+        res.setHeader("Cache-Control", "no-cache");
+        return;
+      }
+      if (/\.(js|css|png|jpe?g|webp|gif|svg|ico|avif|woff2?|map)$/i.test(p)) {
+        res.setHeader(
+          "Cache-Control",
+          IS_PROD ? "public, max-age=2592000, immutable" : "public, max-age=3600",
+        );
+      }
+    } catch (_) {}
+  },
+};
+
+// TM_PWA_SW_NOCACHE_ROUTE_V1
+app.get("/sw.js", (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.setHeader("Service-Worker-Allowed", "/");
+    return res.sendFile(path.join(__tmFrontendDistDir, "sw.js"));
+  } catch (e) {
+    return res.status(404).type("text/plain").send("sw.js not found");
+  }
+});
+
+app.use("/", express.static(__tmFrontendDistDir, __tmFrontendStaticOptions));
+
+app.get(/.*/, (req, res, next) => {
+  try {
+    const method = String(req.method || "").toUpperCase();
+    const url = String(req.originalUrl || req.url || "");
+    if (method !== "GET" && method !== "HEAD") return next();
+    if (
+      url.startsWith("/api/") ||
+      url === "/api" ||
+      url.startsWith("/uploads/") ||
+      url.startsWith("/socket.io/") ||
+      url.startsWith("/health")
+    ) {
+      return next();
+    }
+
+    res.setHeader("Cache-Control", "no-cache");
+    return res.sendFile(__tmFrontendIndexFile);
+  } catch (e) {
+    return next(e);
+  }
+});
+/* /TM_BACKEND_SERVE_FRONTEND_DIST_V1 */
+
+app.use(API_PREFIX, apiNotFound);
+
+// GLOBÁLNÍ ERROR HANDLER
+app.use(globalErrorHandler);
+
+// START SERVERU (http + socket.io + graceful shutdown)
+const __PORT = Number(ENV.PORT || 4000);
+const server = http.createServer(app);
+
+// Socket.IO init (calls/signalling + realtime)
+try {
+  // initSocketServer by měl připojit socket.io na existující HTTP server
+  // a respektovat SOCKET_ORIGIN (CORS pro websocket)
+  initSocketServer(server, {
+    origin: SOCKET_ORIGIN,
+    env: NODE_ENV,
+  });
+  console.log("🧩 Socket.IO init: OK");
+} catch (err) {
+  console.error("❌ Socket.IO init failed:", err?.message || err);
+}
+
+// Boot sequence
+async function boot() {
+  // data dir + file storage
+  await ensureDataDir();
+
+  // Mongo (pokud je nastavené)
+  try {
+    await connectMongo();
+    installMongoShutdownHandlers();
+
+    // TM_FLIXY_SCHEDULER_V1
+    try {
+      const info = startFlixyScheduler({
+        intervalMs: Number(process.env.FLIXY_SCHEDULER_INTERVAL_MS || 15000),
+      });
+      console.log("⏱️ Flixy scheduler: ON", info);
+    } catch (err) {
+      console.warn("⚠️ Flixy scheduler failed:", err?.message || err);
+    }
+
+    // TM_AUDIO_RENDER_WORKER_V1
+    try {
+      const info = startAudioRenderWorker({
+        intervalMs: Number(process.env.AUDIO_RENDER_WORKER_INTERVAL_MS || 5000),
+      });
+      console.log("🎧 Audio render worker: ON", info);
+    } catch (err) {
+      console.warn("⚠️ Audio render worker failed:", err?.message || err);
+    }
+  } catch (err) {
+    console.warn(
+      "⚠️ MongoDB connect failed (server pokračuje):",
+      err?.message || err,
+    );
+  }
+
+  // DEV seed test účtů (pokud ENABLE_TEST_USERS=true)
+  try {
+    await seedTestUsersIfEnabled();
+  } catch (err) {
+    console.warn("⚠️ seedTestUsersIfEnabled failed:", err?.message || err);
+  }
+
+  // --- SSoT health endpoints (safe: no static imports) ---
+  app.get("/health", (_req, res) => res.json({ ok: true }));
+
+  app.get("/health/db", async (_req, res) => {
+    try {
+      const mod = await import("./db/prisma.js");
+      const prisma = mod.prisma;
+      await prisma.$queryRaw`SELECT 1`;
+      res.json({ ok: true, db: "up" });
+    } catch (_e) {
+      res.status(503).json({ ok: false, db: "down" });
+    }
+  });
+  // --- /SSoT health endpoints ---
+  server.listen(__PORT, () => {
+    console.log(`🟢 Backend listening on http://localhost:${__PORT}`);
+  });
+}
+
+boot().catch((err) => {
+  console.error("❌ BOOT FAILED:", err);
+  process.exit(1);
+});
+
+// Graceful shutdown
+async function shutdown(signal) {
+  try {
+    console.log("🧯 Shutdown requested:", signal);
+
+    // TM_FLIXY_SCHEDULER_STOP_V1
+    try {
+      stopFlixyScheduler();
+    } catch (_) {}
+
+    // TM_AUDIO_RENDER_WORKER_STOP_V1
+    try {
+      stopAudioRenderWorker();
+    } catch (_) {}
+
+    await new Promise((resolve) => server.close(() => resolve()));
+  } catch (_) {}
+
+  try {
+    /* gracefulMongoShutdown disabled: SSoT mongo shutdown handlers are installed */
+  } catch (err) {
+    console.warn("⚠️ gracefulMongoShutdown error:", err?.message || err);
+  }
+
+  process.exit(0);
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+
+// Account (SSoT)
+
+// ✅ API mounts (must be ABOVE 404 fallback)
+
+// ✅ API mounts (order matters: /api/account must be above /api)
+
+// PLUS dashboard (SSoT)
+
+/* TM_COMPAT_BIZDASH_V1 */
+// Compat routes for BizDashboard.vue tryMany() fallbacks (NON-/api paths)
+app.use("/wallet", authenticateToken, attachUser, walletCompatRoutes);
+app.use("/orders", authenticateToken, attachUser, ordersCompatRoutes);
+app.use("/digital/orders", authenticateToken, attachUser, ordersCompatRoutes);
+app.use("/payments/stripe", authenticateToken, attachUser, stripeCompatRoutes);
+
+app.use("/api/security", securityRoutes);
+
+// BIZ Team (real routes)
+import { getUploadsDir, resolveFromRoot } from "./utils/paths.js";

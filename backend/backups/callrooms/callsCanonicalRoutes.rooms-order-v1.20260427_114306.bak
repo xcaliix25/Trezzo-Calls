@@ -1,0 +1,33 @@
+import express from 'express'
+
+// EXISTING (legacy calls)
+import callRoutes from './callRoutes.js'
+
+// NEW (rooms)
+import callRoomsRoutes from './callRoomsRoutes.js'
+
+const router = express.Router()
+
+// ---------------------------------------------------------
+// ROOT HEALTH
+// GET /api/calls/_health
+// ---------------------------------------------------------
+router.get('/_health', (_req, res) => {
+  res.json({
+    ok: true,
+    module: 'calls-canonical',
+    ts: new Date().toISOString()
+  })
+})
+
+// ---------------------------------------------------------
+// LEGACY CALLS (zůstávají)
+// ---------------------------------------------------------
+router.use('/', callRoutes)
+
+// ---------------------------------------------------------
+// CALL ROOMS (nová generace)
+// ---------------------------------------------------------
+router.use('/rooms', callRoomsRoutes)
+
+export default router

@@ -1,0 +1,794 @@
+import crypto from 'crypto'
+import CallRoom from '../models/call/CallRoom.js'
+import User from '../models/User.js'
+import { createNotification } from './social/notificationController.js'
+
+// ---------------------------------------------------------
+// HELPERS
+// ---------------------------------------------------------
+const ALLOWED_ROOM_TYPES = ['audio', 'video', 'webinar', 'training']
+// TM_CALLROOM_LECTURER_PENDING_CONTROLLER_V1
+const ALLOWED_ROLES = ['lecturer', 'moderator', 'speaker', 'listener']
+const DEFAULT_MAX_PARTICIPANTS = 50
+const HARD_MAX_PARTICIPANTS = 100
+
+function generateRoomId() {
+  return 'room_' + crypto.randomBytes(6).toString('hex')
+}
+
+function normalizeEmail(e) {
+  return String(e || '').trim().toLowerCase()
+}
+
+function currentUserId(req) {
+  return String(req?.user?.id || req?.user?._id || req?.user?.userId || '').trim()
+}
+
+function currentEmail(req) {
+  return normalizeEmail(req?.user?.email)
+}
+
+function cleanText(value, max = 160) {
+  return String(value || '').trim().slice(0, max)
+}
+
+function sanitizeRoomType(value) {
+  const type = String(value || '').trim().toLowerCase()
+  return ALLOWED_ROOM_TYPES.includes(type) ? type : 'video'
+}
+
+function sanitizeRole(value) {
+  const role = String(value || '').trim().toLowerCase()
+  return ALLOWED_ROLES.includes(role) ? role : 'listener'
+}
+
+function sanitizeMaxParticipants(value) {
+  const n = Number(value || DEFAULT_MAX_PARTICIPANTS)
+  if (!Number.isFinite(n)) return DEFAULT_MAX_PARTICIPANTS
+  return Math.max(2, Math.min(HARD_MAX_PARTICIPANTS, Math.round(n)))
+}
+
+function isParticipant(room, email) {
+  const e = normalizeEmail(email)
+  return !!e && Array.isArray(room?.participants) && room.participants.some(p => normalizeEmail(p?.email) === e)
+}
+
+function participantFor(room, email) {
+  const e = normalizeEmail(email)
+  return Array.isArray(room?.participants)
+    ? room.participants.find(p => normalizeEmail(p?.email) === e)
+    : null
+}
+
+function isHost(room, email) {
+  return normalizeEmail(room?.hostEmail) === normalizeEmail(email)
+}
+
+function canManageRoom(room, email) {
+  const p = participantFor(room, email)
+  const role = String(p?.role || '').toLowerCase()
+  return isHost(room, email) || role === 'lecturer' || role === 'moderator'
+}
+
+function canApproveParticipants(room, email) {
+  const p = participantFor(room, email)
+  const role = String(p?.role || '').toLowerCase()
+  return isHost(room, email) || role === 'lecturer' || role === 'moderator'
+}
+
+function isApprovedParticipant(room, email) {
+  const p = participantFor(room, email)
+  if (!p) return false
+  return String(p?.status || 'approved').toLowerCase() === 'approved'
+}
+
+function roomPayload(room) {
+  return { ok: true, room }
+}
+
+// ---------------------------------------------------------
+// CREATE ROOM
+// POST /api/calls/rooms
+// ---------------------------------------------------------
+export async function createRoom(req, res, next) {
+  try {
+    const email = currentEmail(req)
+    const userId = currentUserId(req)
+
+    if (!email || !userId) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const {
+      title,
+      description,
+      type,
+      maxParticipants,
+      scheduledFor,
+      context,
+      access
+    } = req.body || {}
+
+    const cleanAccess = access && typeof access === 'object'
+      ? {
+          isPrivate: access.isPrivate !== false,
+          inviteOnly: access.inviteOnly !== false,
+          password: access.password ? String(access.password).trim().slice(0, 120) : null
+        }
+      : {
+          isPrivate: true,
+          inviteOnly: true,
+          password: null
+        }
+
+    const room = await CallRoom.create({
+      roomId: generateRoomId(),
+      title: cleanText(title, 120),
+      description: cleanText(description, 600),
+      type: sanitizeRoomType(type),
+      hostUserId: userId,
+      hostEmail: email,
+      maxParticipants: sanitizeMaxParticipants(maxParticipants),
+      scheduledFor: scheduledFor || null,
+      context: context && typeof context === 'object' ? context : {},
+      access: cleanAccess,
+      participants: [
+        {
+          userId,
+          email,
+          role: 'lecturer',
+          joinedAt: new Date(),
+          leftAt: null,
+          status: 'approved',
+          requestedByEmail: email,
+          requestedAt: new Date(),
+          approvedByEmail: email,
+          approvedAt: new Date()
+        }
+      ],
+      meta: {
+        lastUpdateAt: new Date(),
+        createdFrom: 'web'
+      }
+    })
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// GET MY ROOMS
+// GET /api/calls/rooms
+// ---------------------------------------------------------
+export async function getMyRooms(req, res, next) {
+  try {
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const rooms = await CallRoom.find({
+      $or: [
+        { hostEmail: email },
+        { 'participants.email': email }
+      ]
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+
+    return res.json({ ok: true, rooms })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// GET ROOM DETAIL
+// GET /api/calls/rooms/:roomId
+// ---------------------------------------------------------
+export async function getRoomDetail(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!isParticipant(room, email) && room.access?.isPrivate) {
+      return res.status(403).json({ ok: false, message: 'Access denied' })
+    }
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// TM_CALLROOM_PUBLIC_DELETE_SEARCH_V1
+// PUBLIC ROOMS
+// GET /api/calls/rooms/public
+// ---------------------------------------------------------
+export async function getPublicRooms(req, res, next) {
+  try {
+    const rooms = await CallRoom.find({
+      status: { $in: ['CREATED', 'SCHEDULED', 'LIVE'] },
+      'access.isPrivate': false,
+      'access.inviteOnly': false
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+
+    return res.json({ ok: true, rooms })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// TM_CALLROOM_PUBLIC_DELETE_SEARCH_V1
+// DELETE ROOM
+// DELETE /api/calls/rooms/:roomId
+// ---------------------------------------------------------
+export async function deleteRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const actorEmail = currentEmail(req)
+
+    if (!actorEmail) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canManageRoom(room, actorEmail)) {
+      return res.status(403).json({ ok: false, message: 'Only lecturer or moderator can delete room' })
+    }
+
+    await CallRoom.deleteOne({ _id: room._id })
+
+    return res.json({ ok: true, deleted: true, roomId: String(room.roomId || roomId) })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// TM_CALLROOM_PUBLIC_DELETE_SEARCH_V1
+// INVITE USER SEARCH
+// GET /api/calls/rooms/users/search?q=...
+// ---------------------------------------------------------
+export async function searchInviteUsers(req, res, next) {
+  try {
+    const qRaw = String(req.query?.q || '').trim()
+    const me = currentEmail(req)
+
+    if (!me) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    if (qRaw.length < 2) {
+      return res.json({ ok: true, users: [] })
+    }
+
+    // TM_CALLROOM_INVITE_SEARCH_REGISTERED_USERS_V2
+    const normalizeSearch = (value) =>
+      String(value || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim()
+
+    const q = normalizeSearch(qRaw)
+    const escaped = qRaw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const rx = new RegExp(escaped, 'i')
+
+    const rawUsers = await User.find({
+      isDeleted: { $ne: true },
+      $or: [
+        { email: rx },
+        { name: rx },
+        { username: rx },
+        { handle: rx },
+        { slug: rx },
+        { displayName: rx },
+        { firstName: rx },
+        { lastName: rx },
+        { 'profile.displayName': rx },
+        { 'profile.firstName': rx },
+        { 'profile.lastName': rx }
+      ]
+    })
+      .select('_id email name username handle slug displayName firstName lastName avatar avatarUrl photoUrl profilePhoto profile.displayName profile.firstName profile.lastName profile.avatarUrl accountType status isDeleted')
+      .limit(40)
+      .lean()
+
+    let users = rawUsers || []
+
+    if (users.length < 12) {
+      const widerUsers = await User.find({ isDeleted: { $ne: true } })
+        .select('_id email name username handle slug displayName firstName lastName avatar avatarUrl photoUrl profilePhoto profile.displayName profile.firstName profile.lastName profile.avatarUrl accountType status isDeleted')
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .lean()
+
+      const byId = new Map()
+      for (const u of [...users, ...(widerUsers || [])]) {
+        const id = String(u?._id || '')
+        if (id) byId.set(id, u)
+      }
+
+      users = Array.from(byId.values()).filter((u) => {
+        const haystack = normalizeSearch([
+          u.email,
+          u.name,
+          u.username,
+          u.handle,
+          u.slug,
+          u.displayName,
+          u.firstName,
+          u.lastName,
+          u?.profile?.displayName,
+          u?.profile?.firstName,
+          u?.profile?.lastName
+        ].filter(Boolean).join(' '))
+        return haystack.includes(q)
+      })
+    }
+
+    const out = users.slice(0, 12).map((u) => {
+      const displayName = String(
+        u.displayName ||
+        [u.firstName || u?.profile?.firstName, u.lastName || u?.profile?.lastName].filter(Boolean).join(' ') ||
+        u.name ||
+        u.username ||
+        u.handle ||
+        u.slug ||
+        u?.profile?.displayName ||
+        u.email ||
+        ''
+      ).trim()
+
+      return {
+        id: String(u._id || ''),
+        email: String(u.email || ''),
+        displayName,
+        handle: String(u.handle || u.username || u.slug || ''),
+        avatarUrl: u.avatarUrl || u?.profile?.avatarUrl || u.photoUrl || u.profilePhoto || u.avatar || null,
+        accountType: String(u.accountType || ''),
+        status: String(u.status || '')
+      }
+    }).filter((u) => u.id && u.email)
+
+    return res.json({ ok: true, users: out })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// ADD PARTICIPANT
+// POST /api/calls/rooms/:roomId/participants
+// ---------------------------------------------------------
+export async function addParticipant(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const actorEmail = currentEmail(req)
+    const { email, role } = req.body || {}
+    const targetEmail = normalizeEmail(email)
+
+    if (!actorEmail) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    if (!targetEmail) {
+      return res.status(400).json({ ok: false, message: 'Missing participant email' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    const actorCanApprove = canApproveParticipants(room, actorEmail)
+    const nextStatus = actorCanApprove ? 'approved' : 'pending'
+
+    if (!isParticipant(room, actorEmail) && !actorCanApprove) {
+      return res.status(403).json({ ok: false, message: 'Only room participants can request new members' })
+    }
+
+    if (room.participants.length >= Number(room.maxParticipants || DEFAULT_MAX_PARTICIPANTS)) {
+      return res.status(409).json({ ok: false, message: 'Room participant limit reached' })
+    }
+
+    const exists = room.participants.some(p => normalizeEmail(p.email) === targetEmail)
+    if (exists) {
+      return res.json(roomPayload(room))
+    }
+
+    // TM_CALLROOM_INVITE_NOTIFICATION_V2
+    const targetUser = await User.findOne({ email: targetEmail }).select('_id email').lean().catch(() => null)
+
+    room.participants.push({
+      userId: targetUser?._id || null,
+      email: targetEmail,
+      role: sanitizeRole(role),
+      status: nextStatus,
+      requestedByEmail: actorEmail,
+      requestedAt: new Date(),
+      approvedByEmail: actorCanApprove ? actorEmail : null,
+      approvedAt: actorCanApprove ? new Date() : null,
+      rejectedAt: null,
+      joinedAt: null,
+      leftAt: null
+    })
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    if (targetUser?._id) {
+      void createNotification({
+        userId: String(targetUser._id),
+        actorId: currentUserId(req) || null,
+        type: 'CALL_ROOM_INVITE',
+        entityType: 'CALL_ROOM',
+        entityId: String(room.roomId || room._id || ''),
+        title: 'Pozvánka do hovoru',
+        body: actorCanApprove ? actorEmail + ' tě pozval do místnosti: ' + (room.title || 'Trezzo hovor') : actorEmail + ' navrhl tvoje přidání do školení: ' + (room.title || 'Trezzo hovor'),
+        url: '/calls/' + encodeURIComponent(String(room.roomId || '')),
+        meta: {
+          roomId: String(room.roomId || ''),
+          roomTitle: String(room.title || ''),
+          role: sanitizeRole(role),
+          participantStatus: nextStatus,
+          actorEmail
+        },
+        dedupeKey: 'call_room_invite:' + String(room.roomId || '') + ':' + String(targetUser._id)
+      })
+    }
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// JOIN ROOM
+// POST /api/calls/rooms/:roomId/join
+// ---------------------------------------------------------
+export async function joinRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    let participant = participantFor(room, email)
+
+    if (!participant && room.access?.inviteOnly !== false) {
+      return res.status(403).json({ ok: false, message: 'Not invited' })
+    }
+
+    if (participant && String(participant.status || 'approved').toLowerCase() !== 'approved') {
+      return res.status(403).json({ ok: false, message: 'Waiting for lecturer approval' })
+    }
+
+    if (!participant) {
+      if (room.participants.length >= Number(room.maxParticipants || DEFAULT_MAX_PARTICIPANTS)) {
+        return res.status(409).json({ ok: false, message: 'Room participant limit reached' })
+      }
+
+      room.participants.push({
+        userId: currentUserId(req) || null,
+        email,
+        role: 'listener',
+        status: 'approved',
+        requestedByEmail: email,
+        requestedAt: new Date(),
+        approvedByEmail: email,
+        approvedAt: new Date(),
+        joinedAt: new Date(),
+        leftAt: null
+      })
+    } else {
+      participant.userId = participant.userId || currentUserId(req) || null
+      participant.joinedAt = new Date()
+      participant.leftAt = null
+    }
+
+    if (room.status === 'CREATED' || room.status === 'SCHEDULED') {
+      room.status = 'LIVE'
+      room.startedAt = room.startedAt || new Date()
+    }
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// LEAVE ROOM
+// POST /api/calls/rooms/:roomId/leave
+// ---------------------------------------------------------
+export async function leaveRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    const participant = participantFor(room, email)
+
+    if (participant) {
+      participant.leftAt = new Date()
+    }
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json({ ok: true, room })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// TM_CALLROOM_APPROVE_REJECT_CONTROLLER_V1
+// APPROVE PARTICIPANT
+// POST /api/calls/rooms/:roomId/participants/approve
+// Body: { email }
+// ---------------------------------------------------------
+export async function approveParticipant(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const actorEmail = currentEmail(req)
+    const targetEmail = normalizeEmail(req.body?.email || req.query?.email)
+
+    if (!actorEmail) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    if (!targetEmail) {
+      return res.status(400).json({ ok: false, message: 'Missing participant email' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canApproveParticipants(room, actorEmail)) {
+      return res.status(403).json({ ok: false, message: 'Only lecturer or moderator can approve participants' })
+    }
+
+    const participant = participantFor(room, targetEmail)
+
+    if (!participant) {
+      return res.status(404).json({ ok: false, message: 'Participant not found' })
+    }
+
+    participant.status = 'approved'
+    participant.approvedByEmail = actorEmail
+    participant.approvedAt = new Date()
+    participant.rejectedAt = null
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    const targetUser = await User.findOne({ email: targetEmail }).select('_id email').lean().catch(() => null)
+
+    if (targetUser?._id) {
+      void createNotification({
+        userId: String(targetUser._id),
+        actorId: currentUserId(req) || null,
+        type: 'CALL_ROOM_PARTICIPANT_APPROVED',
+        entityType: 'CALL_ROOM',
+        entityId: String(room.roomId || room._id || ''),
+        title: 'Účast ve školení schválena',
+        body: actorEmail + ' schválil tvoji účast v místnosti: ' + (room.title || 'Trezzo hovor'),
+        url: '/calls/' + encodeURIComponent(String(room.roomId || '')),
+        meta: {
+          roomId: String(room.roomId || ''),
+          roomTitle: String(room.title || ''),
+          participantStatus: 'approved',
+          actorEmail
+        },
+        dedupeKey: 'call_room_approved:' + String(room.roomId || '') + ':' + String(targetUser._id)
+      })
+    }
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// TM_CALLROOM_APPROVE_REJECT_CONTROLLER_V1
+// REJECT PARTICIPANT
+// POST /api/calls/rooms/:roomId/participants/reject
+// Body: { email }
+// ---------------------------------------------------------
+export async function rejectParticipant(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const actorEmail = currentEmail(req)
+    const targetEmail = normalizeEmail(req.body?.email || req.query?.email)
+
+    if (!actorEmail) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    if (!targetEmail) {
+      return res.status(400).json({ ok: false, message: 'Missing participant email' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canApproveParticipants(room, actorEmail)) {
+      return res.status(403).json({ ok: false, message: 'Only lecturer or moderator can reject participants' })
+    }
+
+    const participant = participantFor(room, targetEmail)
+
+    if (!participant) {
+      return res.status(404).json({ ok: false, message: 'Participant not found' })
+    }
+
+    participant.status = 'rejected'
+    participant.approvedByEmail = null
+    participant.approvedAt = null
+    participant.rejectedAt = new Date()
+    participant.leftAt = participant.leftAt || new Date()
+
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    const targetUser = await User.findOne({ email: targetEmail }).select('_id email').lean().catch(() => null)
+
+    if (targetUser?._id) {
+      void createNotification({
+        userId: String(targetUser._id),
+        actorId: currentUserId(req) || null,
+        type: 'CALL_ROOM_PARTICIPANT_REJECTED',
+        entityType: 'CALL_ROOM',
+        entityId: String(room.roomId || room._id || ''),
+        title: 'Účast ve školení nebyla schválena',
+        body: actorEmail + ' odmítl tvoji účast v místnosti: ' + (room.title || 'Trezzo hovor'),
+        url: '/calls',
+        meta: {
+          roomId: String(room.roomId || ''),
+          roomTitle: String(room.title || ''),
+          participantStatus: 'rejected',
+          actorEmail
+        },
+        dedupeKey: 'call_room_rejected:' + String(room.roomId || '') + ':' + String(targetUser._id)
+      })
+    }
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// START ROOM
+// POST /api/calls/rooms/:roomId/start
+// ---------------------------------------------------------
+export async function startRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canManageRoom(room, email)) {
+      return res.status(403).json({ ok: false, message: 'Only lecturer or moderator can start room' })
+    }
+
+    room.start()
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ---------------------------------------------------------
+// END ROOM
+// POST /api/calls/rooms/:roomId/end
+// ---------------------------------------------------------
+export async function endRoom(req, res, next) {
+  try {
+    const { roomId } = req.params
+    const email = currentEmail(req)
+
+    if (!email) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized' })
+    }
+
+    const room = await CallRoom.findOne({ roomId })
+
+    if (!room) {
+      return res.status(404).json({ ok: false, message: 'Room not found' })
+    }
+
+    if (!canManageRoom(room, email)) {
+      return res.status(403).json({ ok: false, message: 'Only lecturer or moderator can end room' })
+    }
+
+    room.end()
+    room.meta = room.meta || {}
+    room.meta.lastUpdateAt = new Date()
+
+    await room.save()
+
+    return res.json(roomPayload(room))
+  } catch (err) {
+    next(err)
+  }
+}
